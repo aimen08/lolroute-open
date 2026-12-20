@@ -1,0 +1,28 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  relay:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tests/test_duplicator.py
+      - name: install twice, get the same key, connect through it, remove
+        run: sudo bash tests/test_install.sh
+
+  app:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --edition 2024 --test app/src/dup.rs -o dup_test.exe; ./dup_test.exe
+      - run: cargo build --release
+        working-directory: app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lolroute
+          path: app/target/release/lolroute.exe
