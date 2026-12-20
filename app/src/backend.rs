@@ -1,6 +1,6 @@
 //! Everything that is not drawing: shared state, settings, background probes, and the calls
 //! into windows/relay.ps1 (VPS setup, WireGuard install, tunnel up/down).
-use crate::{dup, net, widgets::HISTORY};
+use crate::{dup, net, places, widgets::HISTORY};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -121,6 +121,9 @@ pub struct Shared {
     pub busy: Option<&'static str>,
     pub message: String,
     pub setup_msg: String,
+    /// Result of the location test, best first; None = not run yet.
+    pub places: Option<Vec<places::Place>>,
+    pub places_at: Option<Instant>,
 }
 
 pub type State = Arc<Mutex<Shared>>;
@@ -374,6 +377,20 @@ fn finish(state: State, job: impl FnOnce() -> Result<String, String> + Send + 's
         let mut s = state.lock().unwrap();
         s.busy = None;
         s.setup_msg = result.unwrap_or_else(|e| e);
+    });
+}
+
+/// Time data centres of several providers, to find the best place for a VPS.
+pub fn test_places(state: State) {
+    if !begin(&state, "TESTING", "") {
+        return;
+    }
+    thread::spawn(move || {
+        let list = places::test();
+        let mut s = state.lock().unwrap();
+        s.busy = None;
+        s.places = Some(list);
+        s.places_at = Some(Instant::now());
     });
 }
 

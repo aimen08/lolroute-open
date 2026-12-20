@@ -4,6 +4,7 @@ mod backend;
 mod bundle;
 mod dup;
 mod net;
+mod places;
 mod tray;
 mod widgets;
 
@@ -164,6 +165,7 @@ struct Dashboard {
     logo: PathBuf,
     /// The VPS screen was opened by hand, to change the VPS.
     show_setup: bool,
+    show_places: bool,
     /// Loss statistics from the packet copier (present once a VPS is set up).
     dup: Option<Arc<dup::Stats>>,
     ip_focus: FocusHandle,
@@ -191,7 +193,7 @@ impl Dashboard {
         let assets = widgets::assets_dir();
         // Your own picture wins: put an "assets" folder with banner.jpg or banner.png next to the .exe.
         let banner = ["banner.jpg", "banner.png"].iter().map(|f| assets.join(f)).find(|p| p.exists()).unwrap_or_else(|| bundle::dir().join("assets/banner.png"));
-        Self { state, banner, logo: assets.join("logo.png"), show_setup: false, dup, ip_focus: cx.focus_handle(), user_focus: cx.focus_handle() }
+        Self { state, banner, logo: assets.join("logo.png"), show_setup: false, show_places: false, dup, ip_focus: cx.focus_handle(), user_focus: cx.focus_handle() }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -442,6 +444,78 @@ impl Dashboard {
         .detach();
     }
 
+    /// Where to get a VPS: the data centres of several providers, timed from this PC.
+    fn places_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
+        let testing = s.busy == Some("TESTING");
+        let list = s.places.as_deref().unwrap_or_default();
+        let (advice, good) = match &s.places {
+            _ if testing => ("Testing 32 data centres. This takes about 15 seconds...".to_string(), true),
+            None => ("Run this at the time you usually lag. During the day every place can look good.".to_string(), false),
+            Some(l) => places::advice(l),
+        };
+        let age = s.places_at.filter(|_| !testing).map(|t| match t.elapsed().as_secs() / 60 {
+            0 => "TESTED JUST NOW".to_string(),
+            m if m < 60 => format!("TESTED {m} MIN AGO"),
+            m => format!("TESTED {} H AGO", m / 60),
+        });
+        let cell = |w: f32, t: String, color: u32| div().w(px(w)).flex_none().child(text(13., FontWeight::SEMIBOLD, color, t));
+        let rows = list.iter().enumerate().map(|(i, p)| {
+            let top = i == 0 && good;
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(42.))
+                .px(px(16.))
+                .rounded(px(10.))
+                .bg(if top { rgba((GREEN << 8) | 0x26) } else { rgba(SURFACE) })
+                .child(cell(44., (i + 1).to_string(), MUTED))
+                .child(div().flex_1().min_w_0().child(text(14., FontWeight::BOLD, if top { GREEN } else { TEXT }, format!("{}  /  {}", p.provider, p.city))))
+                .child(cell(130., format!("{} ms", p.ping), CYAN))
+                .child(cell(110., format!("{} %", p.loss), if p.loss > 5 { RED } else { TEXT }))
+                .child(cell(150., format!("+ ~{} ms", p.onward), MUTED))
+                .child(cell(110., format!("~{} ms", p.total()), GREEN))
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(text(20., FontWeight::BOLD, TEXT, "BEST PLACE FOR A VPS"))
+                    .child(div().flex_1())
+                    .children(age.map(caption))
+                    .child(button("places-back", "close", "BACK", Kind::Soft).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        t.show_places = false;
+                        cx.notify();
+                    })))
+                    .child(button("places-test", "refresh", if testing { "TESTING..." } else if s.places.is_some() { "TEST AGAIN" } else { "START TEST" }, if testing { Kind::Soft } else { Kind::Primary }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        backend::test_places(t.state.clone());
+                        cx.notify();
+                    }))),
+            )
+            .child(text(16., FontWeight::BOLD, if testing { CYAN } else if good { GREEN } else { ORANGE }, advice))
+            .when(!list.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .px(px(16.))
+                        .child(div().w(px(44.)).flex_none())
+                        .child(div().flex_1().child(caption("PROVIDER AND CITY")))
+                        .child(div().w(px(130.)).flex_none().child(caption("PING FROM YOU")))
+                        .child(div().w(px(110.)).flex_none().child(caption("LOST")))
+                        .child(div().w(px(150.)).flex_none().child(caption("FROM THERE TO EUW")))
+                        .child(div().w(px(110.)).flex_none().child(caption("TOTAL"))),
+                )
+            })
+            .child(div().id("places").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(6.)).children(rows))
+            .child(caption("PING IS MEASURED TO A PUBLIC SERVER IN THE SAME DATA CENTRE. THE WAY FROM THERE TO EUW (AMSTERDAM) IS A ROUGH GUESS. CHECK PRICES AND REGIONS WITH THE PROVIDER."))
+    }
+
     fn vps_screen(&self, s: &Shared, window: &Window, cx: &mut Context<Self>) -> Div {
         let working = s.busy.is_some();
         let vps = &s.settings.vps;
@@ -501,6 +575,12 @@ impl Dashboard {
                 cx.notify();
             })))
             .child(Self::note(&s.setup_msg, working))
+            .child(
+                div().flex().items_center().gap(px(10.)).child(caption("NO VPS YET?")).child(pill("find-place", "FIND THE BEST PLACE TO GET ONE", true).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                    t.show_places = true;
+                    cx.notify();
+                }))),
+            )
             .child(other)
             .when(self.show_setup && s.pinned.is_some() && !working, |d| {
                 d.child(button("step-back", "close", "KEEP MY CURRENT VPS", Kind::Soft).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
@@ -639,7 +719,7 @@ impl Render for Dashboard {
         } else if !s.connected && !backend::has_wireguard() {
             self.install_screen(&s, cx)
         } else if !s.connected && (s.pinned.is_none() || self.show_setup) {
-            self.vps_screen(&s, window, cx)
+            if self.show_places { self.places_screen(&s, cx) } else { self.vps_screen(&s, window, cx) }
         } else {
             self.connect_screen(&s, cx)
         };

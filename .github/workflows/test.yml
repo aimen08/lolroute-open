@@ -10,7 +10,7 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: python3 tests/test_duplicator.py
       - name: install twice, get the same key, connect through it, remove
         run: sudo bash tests/test_install.sh
@@ -18,8 +18,9 @@ jobs:
   app:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustc --edition 2024 --test app/src/dup.rs -o dup_test.exe; ./dup_test.exe
+      - run: rustc --edition 2024 --test app/src/places.rs -o places_test.exe; ./places_test.exe
       - run: cargo build --release
         working-directory: app
       - uses: actions/upload-artifact@v4

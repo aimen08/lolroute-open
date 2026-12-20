@@ -9,7 +9,7 @@ shared server: you are the only user of your relay.
 ## What you need
 
 - Windows 10 or 11
-- A VPS with **Ubuntu or Debian** and a public IPv4 address. The smallest size is enough.
+- A VPS with **Ubuntu or Debian** and a public IPv4 address. The smallest size is enough. Read [where it should be](#where-your-vps-should-be) before you get one.
 
 ## Set it up
 
@@ -22,16 +22,33 @@ shared server: you are the only user of your relay.
 Cannot use SSH? Press **COPY SETUP COMMAND**, paste it in your provider's web console, copy the
 `RELAYKEY1:` line it prints and press **PASTE KEY**.
 
-## Choosing a VPS
+## Where your VPS should be
 
-**The route matters more than the price or the size of the VPS.** From one Algerian provider in the evening,
-most servers in Europe took about 250 ms, but servers inside Google Cloud took about 40 ms, because that
-provider has a separate link to Google. Yours may differ.
+**The route from you to the VPS matters most, then the distance from the VPS to the game servers.** Price and
+size hardly matter.
 
-- Pick a location close to the game servers (Amsterdam or Frankfurt for EUW).
-- The app shows the ping to your VPS next to your normal route before you connect. **Compare them at the time
-  you usually lag.** If the VPS is not clearly faster, try another provider.
-- Free offers change often. Check the price, the traffic allowance and the region before you sign up.
+Let the app find it: on the VPS screen, press **FIND THE BEST PLACE TO GET ONE**. It times 32 data centres of
+Google Cloud, Oracle Cloud, AWS, Hetzner, OVH, Vultr and DigitalOcean from your PC and puts the best on top.
+
+> **Run the test at the time you usually lag.** Off-peak, every place can look good and the result means little.
+
+For EUW, whose servers are in Amsterdam, look in this order when several places are about equally fast for you:
+
+| | Location | Extra ping to the game (rough) |
+|---|---|---|
+| Best | Amsterdam, Netherlands, Belgium | 1-5 ms |
+| Good | Frankfurt, London, northern France | 6-8 ms |
+| Fine | Paris, Nuremberg, Falkenstein | 11-13 ms |
+| Only if your ping to it is much lower | Milan, Marseille, Madrid | 18-28 ms |
+
+**Algeria (Algérie Télécom):** in our evening tests in December 2026, Google Cloud in Belgium took about 40-55 ms,
+while the servers we tried at other companies in Europe took 230-260 ms. Not every provider was tested in the
+evening, so run the test yourself before you pay.
+
+- Compare again after the setup: the app shows the ping to your VPS next to your normal route before you connect.
+- Pay by the hour or month at first, so you can switch if it does not help.
+- Free offers change often. Check the price, the traffic allowance and the allowed regions before you sign up.
+  Google's always-free server, for example, is only offered in the US, which is too far for EUW.
 
 ## How it works
 
@@ -67,10 +84,10 @@ The result is one file, `app/target/release/lolroute.exe`.
 
 | Folder | Contents |
 |---|---|
-| `app/` | The Windows app (Rust, GPUI). `src/dup.rs` is the packet copier and port picker. |
+| `app/` | The Windows app (Rust, GPUI). `src/dup.rs` is the packet copier and port picker, `src/places.rs` the location test. |
 | `windows/relay.ps1` | VPS setup, WireGuard install, connect and disconnect. Built into the app. |
 | `server/install.sh` | The whole relay in one script. Built into the app. |
-| `tests/` | Tests. `rustc --edition 2024 --test app/src/dup.rs` builds the ones for the copier. |
+| `tests/` | Tests. The ones for the app are inside `app/src/dup.rs` and `app/src/places.rs`. |
 
 ## Licence
 
