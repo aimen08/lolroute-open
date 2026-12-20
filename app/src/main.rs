@@ -291,8 +291,8 @@ impl Dashboard {
             .gap(px(8.))
             .child(text(20., FontWeight::BOLD, TEXT, "CONNECT"))
             .child(div().flex_1())
-            .child(pill("game-lol", "LEAGUE OF LEGENDS", !all).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_game("lol", cx))))
             .child(pill("game-all", "ALL GAMES", all).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_game("all", cx))))
+            .child(pill("game-lol", "LEAGUE ONLY", !all).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_game("lol", cx))))
             .children((!s.connected && s.busy.is_none()).then(|| {
                 pill("change-vps", "CHANGE VPS", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
                     t.show_setup = true;
@@ -322,7 +322,7 @@ impl Dashboard {
                     .px(px(28.))
                     .child(text(12., FontWeight::BOLD, CYAN, "THROUGH YOUR VPS"))
                     .child(text(38., FontWeight::BOLD, TEXT, if all { "ALL GAMES" } else { "LEAGUE OF LEGENDS" }).line_height(px(42.)))
-                    .child(text(13., FontWeight::SEMIBOLD, TEXT, if all { "Everything on this PC uses your VPS, downloads too" } else { "Only League uses your VPS. Everything else stays on your normal route" })),
+                    .child(text(13., FontWeight::SEMIBOLD, TEXT, if all { "Works with every game. Pause big downloads: they use your VPS too" } else { "Only League uses your VPS. Everything else stays on your normal route" })),
             )
     }
 
@@ -447,11 +447,13 @@ impl Dashboard {
     /// Where to get a VPS: the data centres of several providers, timed from this PC.
     fn places_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
         let testing = s.busy == Some("TESTING");
-        let list = s.places.as_deref().unwrap_or_default();
-        let (advice, good) = match &s.places {
+        let target = s.settings.target();
+        let ranked = s.places.as_ref().map(|l| places::rank(l, target));
+        let list = ranked.as_deref().unwrap_or_default();
+        let (advice, good) = match &ranked {
             _ if testing => ("Testing 32 data centres. This takes about 15 seconds...".to_string(), true),
             None => ("Run this at the time you usually lag. During the day every place can look good.".to_string(), false),
-            Some(l) => places::advice(l),
+            Some(l) => places::advice(l, target),
         };
         let age = s.places_at.filter(|_| !testing).map(|t| match t.elapsed().as_secs() / 60 {
             0 => "TESTED JUST NOW".to_string(),
@@ -473,8 +475,8 @@ impl Dashboard {
                 .child(div().flex_1().min_w_0().child(text(14., FontWeight::BOLD, if top { GREEN } else { TEXT }, format!("{}  /  {}", p.provider, p.city))))
                 .child(cell(130., format!("{} ms", p.ping), CYAN))
                 .child(cell(110., format!("{} %", p.loss), if p.loss > 5 { RED } else { TEXT }))
-                .child(cell(150., format!("+ ~{} ms", p.onward), MUTED))
-                .child(cell(110., format!("~{} ms", p.total()), GREEN))
+                .child(cell(150., format!("+ ~{} ms", p.onward(target)), MUTED))
+                .child(cell(110., format!("~{} ms", p.total(target)), GREEN))
         });
         div()
             .size_full()
@@ -498,6 +500,9 @@ impl Dashboard {
                         cx.notify();
                     }))),
             )
+            .child(div().flex().items_center().gap(px(8.)).child(caption("YOUR GAME'S SERVERS ARE IN")).children(places::TARGETS.iter().map(|&c| {
+                pill(c, c.to_uppercase(), c == target).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set(cx, |st| st.target = c.into())))
+            })).child(div().flex_1()).child(caption("LEAGUE EUW: AMSTERDAM")))
             .child(text(16., FontWeight::BOLD, if testing { CYAN } else if good { GREEN } else { ORANGE }, advice))
             .when(!list.is_empty(), |d| {
                 d.child(
@@ -508,12 +513,12 @@ impl Dashboard {
                         .child(div().flex_1().child(caption("PROVIDER AND CITY")))
                         .child(div().w(px(130.)).flex_none().child(caption("PING FROM YOU")))
                         .child(div().w(px(110.)).flex_none().child(caption("LOST")))
-                        .child(div().w(px(150.)).flex_none().child(caption("FROM THERE TO EUW")))
+                        .child(div().w(px(150.)).flex_none().child(caption("FROM THERE TO GAME")))
                         .child(div().w(px(110.)).flex_none().child(caption("TOTAL"))),
                 )
             })
             .child(div().id("places").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(6.)).children(rows))
-            .child(caption("PING IS MEASURED TO A PUBLIC SERVER IN THE SAME DATA CENTRE. THE WAY FROM THERE TO EUW (AMSTERDAM) IS A ROUGH GUESS. CHECK PRICES AND REGIONS WITH THE PROVIDER."))
+            .child(caption("PING IS MEASURED TO A PUBLIC SERVER IN THE SAME DATA CENTRE. THE WAY FROM THERE TO THE GAME IS A ROUGH GUESS FROM THE DISTANCE. CHECK PRICES AND REGIONS WITH THE PROVIDER."))
     }
 
     fn vps_screen(&self, s: &Shared, window: &Window, cx: &mut Context<Self>) -> Div {

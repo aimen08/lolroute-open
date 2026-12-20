@@ -204,7 +204,7 @@ fn snap() -> Snap {
 }
 
 fn game_name(g: &str) -> &'static str {
-    if g == "all" { "all games" } else { "League" }
+    if g == "lol" { "League only" } else { "all games" }
 }
 
 fn status(s: &Snap) -> String {
@@ -369,8 +369,8 @@ unsafe fn menu(h: HWND) {
         add(m, ID_TOGGLE, toggle, if s.busy.is_some() { MF_GRAYED } else { 0 });
 
         let g = CreatePopupMenu();
-        add(g, ID_LOL, "League of Legends", chk(s.game != "all") | lock);
-        add(g, ID_ALL, "All games (all traffic)", chk(s.game == "all") | lock);
+        add(g, ID_ALL, "All games (all traffic)", chk(s.game != "lol") | lock);
+        add(g, ID_LOL, "League of Legends only", chk(s.game == "lol") | lock);
         let gl = w(&format!("Game: {}", game_name(&s.game)));
         AppendMenuW(m, MF_POPUP, g as usize, gl.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());

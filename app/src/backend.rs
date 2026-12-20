@@ -29,9 +29,11 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// "all" = all traffic goes through the relay, for games without a known list of servers;
-    /// anything else = only League's servers.
+    /// "lol" = only League's servers go through the relay; anything else = everything does, which
+    /// works for every game.
     pub game: String,
+    /// City of the game servers, for the location test; empty = Amsterdam.
+    pub target: String,
     /// Leave IP addresses out of the window, for screenshots.
     pub hide_ip: bool,
     /// What was typed on the VPS screen, for the next time.
@@ -55,7 +57,10 @@ impl Default for Vps {
 
 impl Settings {
     pub fn all_traffic(&self) -> bool {
-        self.game == "all"
+        self.game != "lol"
+    }
+    pub fn target(&self) -> &str {
+        if self.target.is_empty() { places::TARGETS[0] } else { &self.target }
     }
     fn path() -> PathBuf {
         home().join("settings.json")
