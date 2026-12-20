@@ -1,5 +1,10 @@
 # LoL Route
 
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-1fe074?style=for-the-badge&logoColor=black)](https://github.com/aimen08/lolroute-open/releases/latest/download/LoL-Route.exe)
+
+One file, no installer. Windows may warn about an unknown publisher because the app is not signed: press
+**More info**, then **Run anyway**. This is an early version, so please [report problems](https://github.com/aimen08/lolroute-open/issues).
+
 Lag every evening, while the rest of the day is fine? Your provider's link to the game servers may be
 jammed. LoL Route sends your game through **your own VPS** on a better route, and repairs packet loss on the way.
 
