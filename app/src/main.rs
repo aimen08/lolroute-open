@@ -10,9 +10,9 @@ mod widgets;
 
 use backend::{Shared, State};
 use gpui::{
-    App, Application, Bounds, BoxShadow, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent,
-    ObjectFit, PathPromptOptions, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowControlArea,
-    WindowOptions, div, img, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, rgba, size, svg,
+    App, Application, Bounds, ClickEvent, ClipboardItem, Context, Div, FocusHandle, FontWeight, KeyDownEvent, ObjectFit,
+    PathPromptOptions, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowControlArea, WindowOptions, div, img,
+    prelude::*, px, relative, rgb, size, svg,
 };
 use std::{
     path::PathBuf,
@@ -20,16 +20,7 @@ use std::{
     thread,
     time::Duration,
 };
-use widgets::{CYAN, GREEN, chart, fmt_bytes, fmt_elapsed};
-
-const BG: u32 = 0x070b10;
-const SURFACE: u32 = 0xffffff0a; // rgba
-const SURFACE_HI: u32 = 0xffffff14; // rgba
-const TEXT: u32 = 0xeef3f7;
-const MUTED: u32 = 0x8493a5;
-const ORANGE: u32 = 0xf0a030;
-const RED: u32 = 0xff5a5a;
-const INK: u32 = 0x06130c; // text on green
+use widgets::{DARK, GOOD, GROUND, LIME, LOST, PANEL, PAPER, RULE, SOFT, WAIT, alpha, fmt_bytes, fmt_elapsed, graph};
 
 /// The boxes on the VPS screen.
 #[derive(Clone, Copy, PartialEq)]
@@ -38,131 +29,89 @@ enum Field {
     User,
 }
 
+/// What can go through the VPS: id, name, what it means. Each has a picture and a banner in assets.
+const CHOICES: [(&str, &str, &str); 2] = [("all", "All games", "Everything on this PC"), ("lol", "League only", "The rest stays on your normal route")];
+
 // ---------------------------------------------------------------- small UI pieces
 
 fn icon(name: &str, size_px: f32, color: u32) -> impl IntoElement {
-    svg()
-        .path(format!("icons/{name}.svg"))
-        .size(px(size_px))
-        .flex_none()
-        .text_color(rgb(color))
+    svg().path(format!("icons/{name}.svg")).size(px(size_px)).flex_none().text_color(rgb(color))
 }
 
 fn text(size_px: f32, weight: FontWeight, color: u32, s: impl Into<SharedString>) -> Div {
     div().text_size(px(size_px)).font_weight(weight).text_color(rgb(color)).child(s.into())
 }
 
-fn caption(s: impl Into<SharedString>) -> Div {
-    text(11., FontWeight::SEMIBOLD, MUTED, s)
+fn small(s: impl Into<SharedString>) -> Div {
+    text(13., FontWeight::NORMAL, SOFT, s)
 }
 
-fn card() -> Div {
-    div().bg(rgba(SURFACE)).rounded(px(12.))
-}
-
-fn glow(color: u32) -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: Hsla::from(rgba((color << 8) | 0x55)),
-        offset: point(px(0.), px(4.)),
-        blur_radius: px(18.),
-        spread_radius: px(0.),
-    }]
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    Primary,
-    Soft,
-}
-
-fn button(id: impl Into<gpui::ElementId>, icon_name: &str, label: impl Into<SharedString>, kind: Kind) -> Stateful<Div> {
-    let (bg, fg) = match kind {
-        Kind::Primary => (rgba((GREEN << 8) | 0xff), INK),
-        Kind::Soft => (rgba(SURFACE_HI), TEXT),
-    };
+/// The round button. Solid lime = the one thing to press on a screen; outlined = the way out of it.
+fn button(id: &'static str, icon_name: &str, label: &str, solid: bool, on: bool) -> Stateful<Div> {
+    let ink = if !on { SOFT } else if solid { DARK } else { PAPER };
     div()
         .id(id)
-        .flex()
         .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(8.))
-        .h(px(42.))
-        .px(px(20.))
-        .rounded(px(10.))
-        .bg(bg)
-        .when(kind == Kind::Primary, |d| d.shadow(glow(GREEN)))
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.85))
-        .child(icon(icon_name, 17., fg))
-        .child(text(13., FontWeight::BOLD, fg, label))
-}
-
-/// The one thing to press on a screen.
-fn big_button(id: &'static str, icon_name: &str, label: &str, on: bool) -> Stateful<Div> {
-    let fg = if on { INK } else { MUTED };
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .gap(px(14.))
-        .h(px(76.))
-        .w(px(400.))
-        .rounded(px(18.))
-        .bg(if on { rgba((GREEN << 8) | 0xff) } else { rgba(SURFACE_HI) })
-        .when(on, |d| d.shadow(glow(GREEN)).cursor_pointer().hover(|s| s.opacity(0.88)))
-        .child(icon(icon_name, 28., fg))
-        .child(text(25., FontWeight::BOLD, fg, label.to_string()))
-}
-
-fn tile(icon_name: &str, label: &str, value: String, value_color: u32, sub: String) -> Div {
-    card()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .p(px(16.))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(icon(icon_name, 15., GREEN))
-                .child(text(11., FontWeight::BOLD, MUTED, label.to_string())),
-        )
-        .child(text(28., FontWeight::BOLD, value_color, value))
-        .child(caption(sub))
-}
-
-fn legend(color: u32, label: &str) -> Div {
-    div()
+        .h(px(56.))
+        .px(px(27.))
+        .rounded(px(28.))
         .flex()
         .items_center()
-        .gap(px(6.))
-        .child(div().size(px(8.)).rounded(px(4.)).bg(rgb(color)))
-        .child(text(11., FontWeight::BOLD, color, label.to_string()))
+        .gap(px(12.))
+        .border_2()
+        .border_color(rgb(if !on { RULE } else if solid { LIME } else { PAPER }))
+        .when(solid && on, |d| d.bg(rgb(LIME)))
+        .when(on, |d| d.cursor_pointer().hover(|s| s.opacity(0.85)))
+        .child(icon(icon_name, 21., ink))
+        .child(text(17., FontWeight::SEMIBOLD, ink, label.to_string()))
 }
 
 fn pill(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, active: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(14.))
-        .py(px(7.))
-        .rounded(px(8.))
+        .flex_none()
+        .px(px(15.))
+        .py(px(6.))
+        .rounded(px(17.))
+        .border_1()
+        .border_color(rgb(if active { LIME } else { RULE }))
+        .when(active, |d| d.bg(alpha(LIME, 0x22)))
         .cursor_pointer()
-        .bg(if active { rgba((GREEN << 8) | 0x2e) } else { rgba(SURFACE_HI) })
         .hover(|s| s.opacity(0.8))
-        .child(text(12., FontWeight::BOLD, if active { GREEN } else { MUTED }, label))
+        .child(text(14., FontWeight::SEMIBOLD, if active { LIME } else { PAPER }, label))
+}
+
+/// A picture that fills its frame, cropped where the shapes differ. The ring in the ground colour
+/// rounds the corners: a cropped picture has square ones.
+fn framed(picture: PathBuf, inset: f32) -> Div {
+    let around = |d: Div, by: f32| d.absolute().left(px(by)).right(px(by)).top(px(by)).bottom(px(by));
+    around(div(), inset)
+        .child(around(div(), 0.).overflow_hidden().child(img(picture).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Cover)))
+        .child(around(div(), -8.).border_8().border_color(rgb(GROUND)).rounded(px(24.)))
+}
+
+fn named(pic: &str, label: &str) -> Div {
+    div().flex().items_center().gap(px(9.)).child(icon(pic, 18., SOFT)).child(text(15., FontWeight::SEMIBOLD, SOFT, label.to_string()).line_height(px(20.)))
+}
+
+/// "Not connected (B): no answer." as "No answer. (Error B)": the title above already says the rest.
+fn plain(msg: &str) -> String {
+    match msg.strip_prefix("Not connected (").and_then(|m| m.split_once("): ")) {
+        Some((code, why)) => format!("{}{} (Error {code})", why[..1].to_uppercase(), &why[1..]),
+        None => msg.to_string(),
+    }
+}
+
+/// A message about setting up: amber when something needs attention.
+fn note(msg: &str, working: bool) -> Div {
+    let color = if msg.starts_with("Done") { GOOD } else if working { PAPER } else { WAIT };
+    text(15., FontWeight::SEMIBOLD, color, msg.to_string()).line_height(px(21.))
 }
 
 // ---------------------------------------------------------------- view
 
 struct Dashboard {
     state: State,
-    banner: PathBuf,
-    logo: PathBuf,
     /// The VPS screen was opened by hand, to change the VPS.
     show_setup: bool,
     show_places: bool,
@@ -190,10 +139,7 @@ impl Dashboard {
             }
         })
         .detach();
-        let assets = widgets::assets_dir();
-        // Your own picture wins: put an "assets" folder with banner.jpg or banner.png next to the .exe.
-        let banner = ["banner.jpg", "banner.png"].iter().map(|f| assets.join(f)).find(|p| p.exists()).unwrap_or_else(|| bundle::dir().join("assets/banner.png"));
-        Self { state, banner, logo: assets.join("logo.png"), show_setup: false, show_places: false, dup, ip_focus: cx.focus_handle(), user_focus: cx.focus_handle() }
+        Self { state, show_setup: false, show_places: false, dup, ip_focus: cx.focus_handle(), user_focus: cx.focus_handle() }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -247,35 +193,38 @@ impl Dashboard {
 
     // ---- window chrome
 
-    fn titlebar(&self, s: &Shared) -> Div {
+    fn header(&self) -> Div {
         let control = |id: &'static str, icon_name: &'static str, danger: bool| {
             div()
                 .id(id)
                 .w(px(46.))
-                .h_full()
+                .h(px(45.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .hover(move |st| st.bg(if danger { rgba(0xe5484dff) } else { rgba(SURFACE_HI) }))
-                .child(icon(icon_name, 14., MUTED))
+                .hover(move |st| st.bg(if danger { rgb(0xcc263c) } else { alpha(PAPER, 0x1c) }))
+                .child(icon(icon_name, 14., PAPER))
         };
         div()
-            .h(px(40.))
+            .h(px(71.))
             .flex_none()
             .flex()
             .items_center()
+            .pr(px(13.))
+            .border_b_1()
+            .border_color(rgb(RULE))
             .child(
                 div()
                     .flex_1()
                     .h_full()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .pl(px(16.))
+                    .gap(px(11.))
+                    .pl(px(34.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(img(self.logo.clone()).size(px(20.)).flex_none())
-                    .child(text(12., FontWeight::BOLD, TEXT, "LOL ROUTE"))
-                    .child(caption(s.busy.unwrap_or("").to_string()).text_color(rgb(CYAN))),
+                    .child(img(widgets::assets_dir().join("logo.png")).size(px(42.)).flex_none())
+                    .child(text(23., FontWeight::BOLD, PAPER, "LoL Route"))
+                    .child(div().ml(px(3.)).px(px(10.)).py(px(2.)).rounded(px(11.)).border_1().border_color(rgb(RULE)).child(small("Open source"))),
             )
             // Native hit-test areas: Windows itself minimizes, maximizes/restores and closes.
             .child(control("win-min", "minus", false).window_control_area(WindowControlArea::Min))
@@ -283,99 +232,85 @@ impl Dashboard {
             .child(control("win-close", "close", true).window_control_area(WindowControlArea::Close))
     }
 
-    fn header(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
-        let all = s.settings.all_traffic();
+    fn footer() -> Div {
+        let link = |id: &'static str, label: &'static str, url: &'static str| {
+            div().id(id).flex_none().cursor_pointer().hover(|st| st.opacity(0.75)).child(small(label).underline()).on_click(move |_, _, cx| cx.open_url(url))
+        };
         div()
+            .flex_none()
+            .h(px(54.))
+            .mx(px(34.))
+            .border_t_1()
+            .border_color(rgb(RULE))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(text(20., FontWeight::BOLD, TEXT, "CONNECT"))
+            .gap(px(20.))
+            .child(small(format!("Version {}", backend::VERSION)))
+            .child(link("source", "Source code", "https://github.com/aimen08/lolroute-open"))
+            .child(link("made-by", "Made by aymenhamza.com", "https://aymenhamza.com"))
             .child(div().flex_1())
-            .child(pill("game-all", "ALL GAMES", all).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_game("all", cx))))
-            .child(pill("game-lol", "LEAGUE ONLY", !all).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set_game("lol", cx))))
-            .children((!s.connected && s.busy.is_none()).then(|| {
-                pill("change-vps", "CHANGE VPS", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                    t.show_setup = true;
-                    t.state.lock().unwrap().setup_msg.clear();
-                    cx.notify();
-                }))
-            }))
-    }
-
-    fn banner(&self, s: &Shared) -> Div {
-        let all = s.settings.all_traffic();
-        div()
-            .relative()
-            .h(px(150.))
-            .flex_none()
-            .rounded(px(16.))
-            .overflow_hidden()
-            .child(img(self.banner.clone()).absolute().top_0().left_0().w_full().h(px(150.)).rounded(px(16.)).object_fit(ObjectFit::Cover))
-            .child(
-                div()
-                    .relative()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .gap(px(6.))
-                    .px(px(28.))
-                    .child(text(12., FontWeight::BOLD, CYAN, "THROUGH YOUR VPS"))
-                    .child(text(38., FontWeight::BOLD, TEXT, if all { "ALL GAMES" } else { "LEAGUE OF LEGENDS" }).line_height(px(42.)))
-                    .child(text(13., FontWeight::SEMIBOLD, TEXT, if all { "Works with every game. Pause big downloads: they use your VPS too" } else { "Only League uses your VPS. Everything else stays on your normal route" })),
-            )
+            .child(small("Not made or endorsed by Riot Games"))
     }
 
     // ---- first steps: one thing at a time
 
-    /// INSTALL > VPS > CONNECT, with the finished steps ticked.
+    /// The left side while setting up: the three steps, with the finished ones ticked.
     fn steps(now: usize) -> Div {
-        div().flex().items_center().justify_center().gap(px(12.)).children(["INSTALL", "VPS", "CONNECT"].into_iter().enumerate().map(|(i, name)| {
-            let (done, active) = (i + 1 < now, i + 1 == now);
-            let color = if done || active { GREEN } else { MUTED };
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .when(i > 0, |d| d.child(div().w(px(44.)).h(px(2.)).bg(if done || active { rgb(GREEN) } else { rgba(SURFACE_HI) })))
-                .child(
-                    div()
-                        .size(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(15.))
-                        .bg(if active { rgba((GREEN << 8) | 0xff) } else { rgba((color << 8) | 0x26) })
-                        .child(if done { icon("check", 16., GREEN).into_any_element() } else { text(13., FontWeight::BOLD, if active { INK } else { MUTED }, (i + 1).to_string()).into_any_element() }),
-                )
-                .child(text(13., FontWeight::BOLD, if active { TEXT } else { color }, name))
-        }))
-    }
-
-    /// A message under the big button: orange when something needs attention.
-    fn note(msg: &str, working: bool) -> Div {
-        let good = msg.starts_with("Done") || msg.starts_with("Your VPS is ready") || msg.starts_with("Disconnected");
-        div().min_h(px(44.)).max_w(px(680.)).text_center().child(text(14., FontWeight::SEMIBOLD, if good { GREEN } else if working { CYAN } else { ORANGE }, msg.to_string()))
+        let list = [("Install WireGuard", "Free, and only needed once"), ("Set up your VPS", "Your own server on a better route"), ("Connect", "Then start your game")];
+        div()
+            .w(relative(0.32))
+            .min_w(px(326.))
+            .max_w(px(440.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .rounded(px(21.))
+            .border_1()
+            .border_color(rgb(RULE))
+            .p(px(28.))
+            .gap(px(26.))
+            .children(list.into_iter().enumerate().map(|(i, (name, what))| {
+                let (done, active) = (i + 1 < now, i + 1 == now);
+                div()
+                    .flex_none()
+                    .flex()
+                    .gap(px(15.))
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .flex_none()
+                            .rounded(px(18.))
+                            .border_2()
+                            .border_color(rgb(if done || active { LIME } else { RULE }))
+                            .when(active, |d| d.bg(rgb(LIME)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if done { icon("tick", 19., LIME).into_any_element() } else { text(16., FontWeight::BOLD, if active { DARK } else { SOFT }, (i + 1).to_string()).into_any_element() }),
+                    )
+                    .child(div().min_w_0().child(text(18., FontWeight::BOLD, if active { PAPER } else { SOFT }, name).line_height(px(24.))).child(small(what).line_height(px(18.))))
+            }))
+            .child(div().flex_1().min_h_0().relative().child(img(widgets::assets_dir().join("relay.png")).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain)))
     }
 
     fn install_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
         let working = s.busy.is_some();
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(26.))
-            .child(Self::steps(1))
-            .child(div().mt(px(18.)).size(px(96.)).flex().items_center().justify_center().rounded(px(28.)).bg(rgba((GREEN << 8) | 0x26)).child(icon("shield", 46., GREEN)))
-            .child(text(38., FontWeight::BOLD, TEXT, "INSTALL WIREGUARD"))
-            .child(div().max_w(px(600.)).text_center().child(text(16., FontWeight::NORMAL, MUTED, "LoL Route needs this free program to connect. Press the button, then press Yes when Windows asks.")))
-            .child(big_button("step-install", "shield", if working { "INSTALLING..." } else { "INSTALL" }, !working).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                backend::install_wireguard(t.state.clone());
-                cx.notify();
-            })))
-            .child(Self::note(&s.setup_msg, working))
+        div().size_full().flex().gap(px(48.)).child(Self::steps(1)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(22.))
+                .child(text(40., FontWeight::BOLD, PAPER, "Install WireGuard").line_height(px(48.)))
+                .child(div().max_w(px(520.)).child(text(18., FontWeight::NORMAL, SOFT, "LoL Route needs this free program to connect. Press the button, then press Yes when Windows asks.").line_height(px(27.))))
+                .child(div().flex().child(button("step-install", "power", if working { "Installing..." } else { "Install WireGuard" }, true, !working).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                    backend::install_wireguard(t.state.clone());
+                    cx.notify();
+                }))))
+                .child(div().min_h(px(44.)).max_w(px(560.)).child(note(&s.setup_msg, working))),
+        )
     }
 
     /// One key press in a text box.
@@ -408,7 +343,7 @@ impl Dashboard {
     fn text_box(&self, field: Field, label: &str, hint: &str, value: &str, window: &Window, cx: &mut Context<Self>) -> Div {
         let (id, focus) = if field == Field::Ip { ("box-ip", &self.ip_focus) } else { ("box-user", &self.user_focus) };
         let focused = focus.is_focused(window);
-        div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).child(caption(label.to_string())).child(
+        div().flex_1().min_w_0().flex().flex_col().gap(px(8.)).child(text(15., FontWeight::SEMIBOLD, PAPER, label.to_string())).child(
             div()
                 .id(id)
                 .track_focus(focus)
@@ -417,17 +352,17 @@ impl Dashboard {
                     window.focus(if field == Field::Ip { &t.ip_focus } else { &t.user_focus });
                     cx.notify();
                 }))
-                .h(px(48.))
+                .h(px(50.))
                 .flex()
                 .items_center()
-                .px(px(14.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(if focused { rgb(GREEN) } else { rgba(SURFACE_HI) })
-                .bg(rgba(SURFACE))
+                .px(px(16.))
+                .rounded(px(12.))
+                .border_2()
+                .border_color(rgb(if focused { LIME } else { RULE }))
+                .bg(rgb(PANEL))
                 .cursor_text()
-                .child(if value.is_empty() && !focused { text(16., FontWeight::NORMAL, MUTED, hint.to_string()) } else { text(16., FontWeight::BOLD, TEXT, value.to_string()) })
-                .when(focused, |d| d.child(div().w(px(2.)).h(px(20.)).ml(px(1.)).bg(rgb(GREEN)))),
+                .child(if value.is_empty() && !focused { text(17., FontWeight::NORMAL, SOFT, hint.to_string()) } else { text(17., FontWeight::SEMIBOLD, PAPER, value.to_string()) })
+                .when(focused, |d| d.child(div().w(px(2.)).h(px(22.)).ml(px(1.)).bg(rgb(LIME)))),
         )
     }
 
@@ -444,6 +379,84 @@ impl Dashboard {
         .detach();
     }
 
+    fn vps_screen(&self, s: &Shared, window: &Window, cx: &mut Context<Self>) -> Div {
+        let working = s.busy.is_some();
+        let vps = &s.settings.vps;
+        let key_name = std::path::Path::new(&vps.key_file).file_name().map(|n| n.to_string_lossy().into_owned());
+        let with_key = key_name.is_some();
+        let boxes = div()
+            .flex()
+            .gap(px(16.))
+            .child(self.text_box(Field::Ip, "IP address", "203.0.113.5", &vps.ip, window, cx))
+            .child(self.text_box(Field::User, "User", "root", &vps.user, window, cx));
+        let login = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(pill("login-password", "Password", !with_key).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set(cx, |st| st.vps.key_file.clear()))))
+            .child(pill("login-key", key_name.map(|n| format!("Key file: {n}")).unwrap_or_else(|| "Key file...".into()), with_key).max_w(px(330.)).overflow_hidden().on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.pick_key_file(cx))))
+            .child(small(if with_key { "The file your provider gave you" } else { "You type it in the window that opens" }));
+        let press = div()
+            .flex()
+            .gap(px(14.))
+            .child(button("step-vps", "power", if working { "Setting up..." } else { "Set up my VPS" }, true, !working).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                backend::setup_vps(t.state.clone());
+                cx.notify();
+            })))
+            .when(self.show_setup && s.pinned.is_some() && !working, |d| {
+                d.child(button("step-back", "close", "Keep my current VPS", false, true).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                    t.show_setup = false;
+                    cx.notify();
+                })))
+            });
+        let more = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .pt(px(18.))
+            .border_t_1()
+            .border_color(rgb(RULE))
+            .child(div().flex().items_center().gap(px(10.)).child(div().w(px(120.)).flex_none().child(small("No VPS yet?"))).child(pill("find-place", "Find the best place to get one", true).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                t.show_places = true;
+                cx.notify();
+            }))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().w(px(120.)).flex_none().child(small("Can't use SSH?")))
+                    .child(pill("copy-command", "1. Copy setup command", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        if let Some(c) = backend::setup_command(&t.state) {
+                            cx.write_to_clipboard(ClipboardItem::new_string(c));
+                        }
+                        cx.notify();
+                    })))
+                    .child(pill("paste-key", "2. Paste key", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                        backend::import_key(t.state.clone(), clip);
+                        cx.notify();
+                    }))),
+            );
+        div().size_full().flex().gap(px(48.)).child(Self::steps(2)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(px(760.))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(18.))
+                .child(text(36., FontWeight::BOLD, PAPER, "Set up your VPS").line_height(px(44.)))
+                .child(text(16., FontWeight::NORMAL, SOFT, "Any VPS with Ubuntu or Debian works. LoL Route logs in once, installs the relay and saves the key on this PC.").line_height(px(24.)))
+                .child(boxes)
+                .child(login)
+                .child(press)
+                .child(div().min_h(px(42.)).child(note(&s.setup_msg, working)))
+                .child(more),
+        )
+    }
+
     /// Where to get a VPS: the data centres of several providers, timed from this PC.
     fn places_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
         let testing = s.busy == Some("TESTING");
@@ -456,143 +469,66 @@ impl Dashboard {
             Some(l) => places::advice(l, target),
         };
         let age = s.places_at.filter(|_| !testing).map(|t| match t.elapsed().as_secs() / 60 {
-            0 => "TESTED JUST NOW".to_string(),
-            m if m < 60 => format!("TESTED {m} MIN AGO"),
-            m => format!("TESTED {} H AGO", m / 60),
+            0 => "Tested just now".to_string(),
+            m if m < 60 => format!("Tested {m} min ago"),
+            m => format!("Tested {} h ago", m / 60),
         });
-        let cell = |w: f32, t: String, color: u32| div().w(px(w)).flex_none().child(text(13., FontWeight::SEMIBOLD, color, t));
+        const WIDTHS: [f32; 5] = [44., 130., 90., 170., 100.];
+        let cell = |i: usize, child: Div| div().w(px(WIDTHS[i])).flex_none().child(child);
+        let row = |first: Div, name: Div, rest: [Div; 4]| {
+            let [a, b, c, d] = rest;
+            div().flex_none().flex().items_center().px(px(16.)).child(cell(0, first)).child(div().flex_1().min_w_0().child(name)).child(cell(1, a)).child(cell(2, b)).child(cell(3, c)).child(cell(4, d))
+        };
+        let peak = list.iter().map(|p| p.total(target)).max().unwrap_or(1).max(1);
         let rows = list.iter().enumerate().map(|(i, p)| {
             let top = i == 0 && good;
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(42.))
-                .px(px(16.))
-                .rounded(px(10.))
-                .bg(if top { rgba((GREEN << 8) | 0x26) } else { rgba(SURFACE) })
-                .child(cell(44., (i + 1).to_string(), MUTED))
-                .child(div().flex_1().min_w_0().child(text(14., FontWeight::BOLD, if top { GREEN } else { TEXT }, format!("{}  /  {}", p.provider, p.city))))
-                .child(cell(130., format!("{} ms", p.ping), CYAN))
-                .child(cell(110., format!("{} %", p.loss), if p.loss > 5 { RED } else { TEXT }))
-                .child(cell(150., format!("+ ~{} ms", p.onward(target)), MUTED))
-                .child(cell(110., format!("~{} ms", p.total(target)), GREEN))
+            let strong = |s: String, color: u32| text(15., FontWeight::SEMIBOLD, color, s);
+            row(
+                strong((i + 1).to_string(), SOFT),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .child(div().w(px(230.)).flex_none().child(text(16., FontWeight::BOLD, if top { LIME } else { PAPER }, format!("{}, {}", p.provider, p.city)).truncate()))
+                    // the total as a bar, so the good ones can be seen at a glance
+                    .child(div().flex_1().h(px(6.)).mr(px(24.)).child(div().h_full().rounded(px(3.)).w(relative(p.total(target) as f32 / peak as f32)).bg(if i < 3 { rgb(LIME) } else { alpha(LIME, 0x55) }))),
+                [strong(format!("{} ms", p.ping), PAPER), strong(format!("{} %", p.loss), if p.loss > 5 { LOST } else { PAPER }), strong(format!("+ about {} ms", p.onward(target)), SOFT), strong(format!("{} ms", p.total(target)), LIME)],
+            )
+            .h(px(42.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .when(top, |d| d.bg(alpha(LIME, 0x18)))
         });
         div()
             .size_full()
             .flex()
             .flex_col()
-            .gap(px(14.))
+            .gap(px(15.))
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(text(20., FontWeight::BOLD, TEXT, "BEST PLACE FOR A VPS"))
+                    .gap(px(14.))
+                    .child(text(34., FontWeight::BOLD, PAPER, "Best place for a VPS").line_height(px(44.)))
                     .child(div().flex_1())
-                    .children(age.map(caption))
-                    .child(button("places-back", "close", "BACK", Kind::Soft).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                    .children(age.map(small))
+                    .child(button("places-back", "close", "Back", false, true).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
                         t.show_places = false;
                         cx.notify();
                     })))
-                    .child(button("places-test", "refresh", if testing { "TESTING..." } else if s.places.is_some() { "TEST AGAIN" } else { "START TEST" }, if testing { Kind::Soft } else { Kind::Primary }).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                    .child(button("places-test", "clock", if testing { "Testing..." } else if s.places.is_some() { "Test again" } else { "Start test" }, true, !testing).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
                         backend::test_places(t.state.clone());
                         cx.notify();
                     }))),
             )
-            .child(div().flex().items_center().gap(px(8.)).child(caption("YOUR GAME'S SERVERS ARE IN")).children(places::TARGETS.iter().map(|&c| {
-                pill(c, c.to_uppercase(), c == target).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set(cx, |st| st.target = c.into())))
-            })).child(div().flex_1()).child(caption("LEAGUE EUW: AMSTERDAM")))
-            .child(text(16., FontWeight::BOLD, if testing { CYAN } else if good { GREEN } else { ORANGE }, advice))
-            .when(!list.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .px(px(16.))
-                        .child(div().w(px(44.)).flex_none())
-                        .child(div().flex_1().child(caption("PROVIDER AND CITY")))
-                        .child(div().w(px(130.)).flex_none().child(caption("PING FROM YOU")))
-                        .child(div().w(px(110.)).flex_none().child(caption("LOST")))
-                        .child(div().w(px(150.)).flex_none().child(caption("FROM THERE TO GAME")))
-                        .child(div().w(px(110.)).flex_none().child(caption("TOTAL"))),
-                )
-            })
-            .child(div().id("places").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap(px(6.)).children(rows))
-            .child(caption("PING IS MEASURED TO A PUBLIC SERVER IN THE SAME DATA CENTRE. THE WAY FROM THERE TO THE GAME IS A ROUGH GUESS FROM THE DISTANCE. CHECK PRICES AND REGIONS WITH THE PROVIDER."))
-    }
-
-    fn vps_screen(&self, s: &Shared, window: &Window, cx: &mut Context<Self>) -> Div {
-        let working = s.busy.is_some();
-        let vps = &s.settings.vps;
-        let key_name = std::path::Path::new(&vps.key_file).file_name().map(|n| n.to_string_lossy().into_owned());
-        let login = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(caption("LOGIN"))
-            .child(pill("login-password", "PASSWORD", key_name.is_none()).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.set(cx, |st| st.vps.key_file.clear()))))
-            .child(pill("login-key", key_name.as_ref().map(|n| format!("KEY FILE: {n}")).unwrap_or_else(|| "KEY FILE...".into()), key_name.is_some()).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.pick_key_file(cx))))
-            .child(div().flex_1())
-            .child(caption(if key_name.is_some() { "The file your provider gave you" } else { "You type it in the window that opens" }));
-        let form = card()
-            .w(px(720.))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .p(px(22.))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(14.))
-                    .child(self.text_box(Field::Ip, "IP ADDRESS OF YOUR VPS", "203.0.113.5", &vps.ip, window, cx))
-                    .child(self.text_box(Field::User, "USER (ROOT, UBUNTU, ...)", "root", &vps.user, window, cx)),
-            )
-            .child(login);
-        let other = div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .child(caption("NO SSH? USE YOUR PROVIDER'S CONSOLE:"))
-            .child(pill("copy-command", "1. COPY SETUP COMMAND", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                if let Some(c) = backend::setup_command(&t.state) {
-                    cx.write_to_clipboard(ClipboardItem::new_string(c));
-                }
-                cx.notify();
-            })))
-            .child(pill("paste-key", "2. PASTE KEY", false).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                let clip = cx.read_from_clipboard().and_then(|item| item.text());
-                backend::import_key(t.state.clone(), clip);
-                cx.notify();
-            })));
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(20.))
-            .child(Self::steps(2))
-            .child(text(38., FontWeight::BOLD, TEXT, "CONNECT YOUR VPS").mt(px(10.)))
-            .child(div().max_w(px(660.)).text_center().child(text(16., FontWeight::NORMAL, MUTED, "Use any VPS with Ubuntu or Debian. LoL Route logs in once, installs the relay and saves the key on this PC.")))
-            .child(form)
-            .child(big_button("step-vps", "bolt", if working { "SETTING UP..." } else { "SET UP MY VPS" }, !working).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                backend::setup_vps(t.state.clone());
-                cx.notify();
-            })))
-            .child(Self::note(&s.setup_msg, working))
-            .child(
-                div().flex().items_center().gap(px(10.)).child(caption("NO VPS YET?")).child(pill("find-place", "FIND THE BEST PLACE TO GET ONE", true).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                    t.show_places = true;
-                    cx.notify();
-                }))),
-            )
-            .child(other)
-            .when(self.show_setup && s.pinned.is_some() && !working, |d| {
-                d.child(button("step-back", "close", "KEEP MY CURRENT VPS", Kind::Soft).on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
-                    t.show_setup = false;
-                    cx.notify();
-                })))
-            })
+            .child(div().flex_none().flex().items_center().gap(px(9.)).child(text(15., FontWeight::SEMIBOLD, PAPER, "Your game's servers are in")).children(places::TARGETS.iter().map(|&c| {
+                pill(c, c, c == target).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set(cx, |st| st.target = c.into())))
+            })).child(div().flex_1()).child(small("League EUW is in Amsterdam")))
+            .child(text(16., FontWeight::SEMIBOLD, if testing { PAPER } else if good { GOOD } else { WAIT }, advice).flex_none().line_height(px(23.)))
+            .when(!list.is_empty(), |d| d.child(row(small(""), small("Provider and city"), [small("Ping from you"), small("Lost"), small("From there to game"), small("Total")])))
+            .child(div().id("places").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().children(rows))
+            .child(small("Ping is measured to a public server in the same data centre. The way from there to the game is a rough guess from the distance. Check prices and regions with the provider.").flex_none().line_height(px(18.)))
     }
 
     // ---- connect
@@ -601,160 +537,197 @@ impl Dashboard {
     fn verdict(s: &Shared) -> (String, u32) {
         let port = s.pinned.as_ref().map(|p| p.port).unwrap_or(0);
         match (backend::typical(&s.relay), backend::typical(&s.direct)) {
-            (None, _) if s.relay.len() >= 8 => (format!("YOUR VPS DOES NOT ANSWER. ALLOW UDP PORT {port} IN YOUR PROVIDER'S FIREWALL."), ORANGE),
-            (None, _) => ("MEASURING...".into(), MUTED),
-            (Some(r), None) => (format!("TO YOUR VPS: {r} MS"), CYAN),
-            (Some(r), Some(d)) if r + 10 < d => (format!("TO YOUR VPS: {r} MS  /  NORMAL ROUTE TO AMSTERDAM: {d} MS"), GREEN),
-            (Some(r), Some(d)) => (format!("TO YOUR VPS: {r} MS  /  NORMAL ROUTE TO AMSTERDAM: {d} MS. THIS VPS MAY ONLY HELP WITH PACKET LOSS."), ORANGE),
+            (None, _) if s.relay.len() >= 8 => (format!("Your VPS does not answer. Allow UDP port {port} in your provider's firewall."), WAIT),
+            (None, _) => ("Measuring the ping to your VPS...".into(), SOFT),
+            (Some(r), None) => (format!("To your VPS: {r} ms"), PAPER),
+            (Some(r), Some(d)) if r + 10 < d => (format!("To your VPS: {r} ms. Normal route to Amsterdam: {d} ms."), GOOD),
+            (Some(r), Some(d)) => (format!("To your VPS: {r} ms. Normal route to Amsterdam: {d} ms. Right now this VPS may only help with packet loss."), WAIT),
         }
     }
 
-    /// Nothing but the Connect button until the connection works.
-    fn connect_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
-        let working = s.busy.is_some();
-        let (title, color) = match s.busy {
-            Some("DISCONNECTING") => ("DISCONNECTING...", CYAN),
-            Some(_) => ("CONNECTING...", CYAN),
-            None => ("NOT CONNECTED", ORANGE),
-        };
-        let (verdict, verdict_color) = Self::verdict(s);
-        div().size_full().flex().flex_col().gap(px(14.)).child(self.header(s, cx)).child(self.banner(s)).child(
-            card()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(18.))
-                .child(Self::steps(3))
-                .child(div().mt(px(10.)).size(px(84.)).flex().items_center().justify_center().rounded(px(26.)).bg(rgba((color << 8) | 0x26)).child(icon("shield", 42., color)))
-                .child(text(40., FontWeight::BOLD, color, title))
-                .child(text(16., FontWeight::NORMAL, MUTED, if working { "This can take up to a minute. Press Yes when Windows asks." } else { "You are on your normal internet route. Press CONNECT before you play." }))
-                .child(big_button("connect", "bolt", if working { "PLEASE WAIT" } else { "CONNECT" }, !working).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.toggle(cx))))
-                .child(text(13., FontWeight::BOLD, verdict_color, verdict))
-                .child(Self::note(&s.message, working)),
-        )
+    /// The choice in use as a tall picture, the other one as a banner below it.
+    fn choices(s: &Shared, cx: &mut Context<Self>) -> Div {
+        let pick = usize::from(!s.settings.all_traffic());
+        let assets = widgets::assets_dir();
+        div().w(relative(0.32)).min_w(px(326.)).max_w(px(600.)).flex_none().flex().flex_col().gap(px(12.)).children([pick, 1 - pick].into_iter().map(|i| {
+            let (id, name, what) = CHOICES[i];
+            let card = div().id(id).relative().cursor_pointer().on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set_game(id, cx)));
+            if i == pick {
+                card.flex_1()
+                    .min_h_0()
+                    .child(framed(assets.join(format!("{id}.png")), 5.))
+                    .child(div().absolute().top_0().left_0().size_full().border_2().border_color(rgb(LIME)).rounded(px(21.)))
+                    .child(div().absolute().right(px(25.)).top(px(26.)).size(px(33.)).rounded(px(17.)).border_2().border_color(rgb(DARK)).bg(rgb(LIME)).flex().items_center().justify_center().child(icon("tick", 19., DARK)))
+                    .child(div().absolute().left(px(26.)).right(px(20.)).bottom(px(24.)).child(text(29., FontWeight::BOLD, PAPER, name).line_height(px(36.))).child(text(15., FontWeight::NORMAL, SOFT, what).line_height(px(20.))))
+            } else {
+                card.flex_none()
+                    .h(px(114.))
+                    .mx(px(5.))
+                    .child(framed(assets.join(format!("{id}-banner.png")), 0.))
+                    .child(div().absolute().left(px(22.)).top_0().h_full().flex().items_center().child(text(19., FontWeight::SEMIBOLD, PAPER, name)))
+                    .hover(|st| st.opacity(0.85))
+            }
+        }))
     }
 
-    fn connected_screen(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
+    /// The state, one button and the live numbers.
+    fn console(&self, s: &Shared, cx: &mut Context<Self>) -> Div {
+        let (live, busy) = (backend::is_live(s), s.busy.is_some());
         let all = s.settings.all_traffic();
+        let (title, color) = match s.busy {
+            Some("DISCONNECTING") => ("Disconnecting", WAIT),
+            Some(_) => ("Connecting", WAIT),
+            None if live => ("Connected", GOOD),
+            None => ("Disconnected", PAPER),
+        };
+        // what went wrong, or what the app is doing right now; "all fine" needs no words
+        let news = if ["Connected", "Disconnected", "Your VPS is ready"].iter().any(|m| s.message.starts_with(m)) { "" } else { s.message.as_str() };
+        let light = if color == PAPER { 0x9aa09c } else { color };
+        let state = div()
+            .flex()
+            .items_center()
+            .gap(px(13.))
+            .child(div().size(px(24.)).flex_none().rounded(px(12.)).bg(alpha(light, 0x40)).flex().items_center().justify_center().child(div().size(px(14.)).rounded(px(7.)).bg(rgb(light))))
+            .child(text(34., FontWeight::BOLD, color, title).line_height(px(44.)));
+        let hidden = s.settings.hide_ip;
+        let address = s.pinned.as_ref().map(|p| p.server.to_string()).unwrap_or_default();
+        let link = |id: &'static str, label: &'static str| div().id(id).flex_none().cursor_pointer().hover(|st| st.opacity(0.75)).child(text(14., FontWeight::SEMIBOLD, PAPER, label).underline());
+        let under = if live && !news.is_empty() {
+            div().child(text(15., FontWeight::SEMIBOLD, WAIT, news.to_string()).line_height(px(20.)))
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .child(text(15., FontWeight::SEMIBOLD, SOFT, if hidden { "Your VPS".to_string() } else { format!("Your VPS, {address}") }).line_height(px(20.)))
+                .child(link("hide-ip", if hidden { "Show IP" } else { "Hide IP" }).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set(cx, |st| st.hide_ip = !hidden))))
+                .children((!s.connected && !busy).then(|| {
+                    link("change-vps", "Change VPS").on_click(cx.listener(|t, _: &ClickEvent, _, cx| {
+                        t.show_setup = true;
+                        t.state.lock().unwrap().setup_msg.clear();
+                        cx.notify();
+                    }))
+                }))
+        };
+        let label = if busy { "Please wait" } else if live { "Disconnect" } else { "Connect" };
+        let top = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(20.))
+            .pb(px(26.))
+            .border_b_1()
+            .border_color(rgb(RULE))
+            .child(div().min_w_0().flex().flex_col().gap(px(9.)).child(state).child(under))
+            .child(button("connect", "power", label, !live, !busy).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.toggle(cx))));
+        let page = div().flex_1().min_w_0().h_full().flex().flex_col().child(top);
+        if !live {
+            let (head, body, tint) = if busy {
+                ("Press Yes when Windows asks", if news.is_empty() { "This can take up to a minute.".to_string() } else { news.to_string() }, if news.is_empty() { SOFT } else { WAIT })
+            } else if !news.is_empty() {
+                ("Not connected", plain(news), WAIT)
+            } else {
+                let (v, c) = Self::verdict(s);
+                ("3 copies per packet", v, c)
+            };
+            return page.child(div().flex_1().min_h_0().mt(px(16.)).relative().child(img(widgets::assets_dir().join("relay.png")).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Contain))).child(
+                div()
+                    .flex_none()
+                    .min_h(px(104.))
+                    .pt(px(10.))
+                    .pb(px(6.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(text(26., FontWeight::BOLD, PAPER, head).line_height(px(34.)))
+                    .child(div().max_w(px(560.)).child(text(16., FontWeight::SEMIBOLD, tint, body).line_height(px(23.)).text_center())),
+            );
+        }
+
         let route: Vec<Option<u32>> = s.relay.iter().copied().collect();
         // meaningless while everything goes through the VPS, so it is left out then
         let direct: Vec<Option<u32>> = if all { vec![] } else { s.direct.iter().copied().collect() };
-        let now = route.last().copied().flatten();
-        let recent: Vec<u32> = route.iter().rev().take(12).flatten().copied().collect();
-        let spiking = recent.len() > 3 && recent.iter().max().unwrap() - recent.iter().min().unwrap() > 25;
+        let ping = route.last().copied().flatten();
         let loss = self.dup.as_ref().map(|d| (d.raw.load(Relaxed), d.repaired.load(Relaxed))).filter(|l| l.0 != dup::NONE).map(|(raw, left)| (raw as f32 / 10., left as f32 / 10.));
-        let busy = s.busy.is_some();
-
-        let status = div()
-            .flex()
-            .items_center()
-            .gap(px(14.))
-            .child(div().size(px(44.)).flex_none().flex().items_center().justify_center().rounded(px(12.)).bg(rgba((GREEN << 8) | 0x26)).child(icon("shield", 22., GREEN)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(if busy { text(26., FontWeight::BOLD, CYAN, "DISCONNECTING...") } else { text(26., FontWeight::BOLD, GREEN, "CONNECTED") })
-                    .child(caption(s.message.to_uppercase()).truncate()),
-            )
-            .child(button("disconnect", "bolt", if busy { "PLEASE WAIT" } else { "DISCONNECT" }, Kind::Soft).h(px(56.)).min_w(px(230.)).on_click(cx.listener(|t, _: &ClickEvent, _, cx| t.toggle(cx))));
-
-        let tiles = div()
-            .flex()
-            .gap(px(12.))
-            .child(tile(
-                "signal",
-                "PING TO VPS",
-                now.map(|v| format!("{v} MS")).unwrap_or_else(|| "-- MS".into()),
-                CYAN,
-                if spiking { "SPIKING / NOT YOUR IN-GAME PING" } else { "STABLE / NOT YOUR IN-GAME PING" }.into(),
-            ))
-            .child(match loss {
-                Some((raw, left)) => tile("shield", "PACKET LOSS", format!("{left:.1} %"), if left > 2.0 { RED } else { GREEN }, format!("AFTER REPAIR / LINE LOSES {raw:.0} %")),
-                None => tile("shield", "PACKET LOSS", "-- %".into(), TEXT, "APPEARS WHILE YOU PLAY".into()),
-            })
-            .child(tile("gamepad", if all { "ALL TRAFFIC" } else { "GAME TRAFFIC" }, fmt_bytes(s.bytes), TEXT, "THROUGH YOUR VPS".into()))
-            .child(tile("timer", "CONNECTED FOR", fmt_elapsed(s.since), TEXT, "THIS SESSION".into()));
-
-        let peak = direct.iter().chain(route.iter()).flatten().copied().max().unwrap_or(0);
-        let max = ((peak as f32 * 1.25 / 50.0).ceil() * 50.0).max(150.0);
-        let hidden = s.settings.hide_ip;
-        let address = s.pinned.as_ref().map(|p| p.server.to_string()).unwrap_or_default();
-        let chart_card = card()
-            .flex_1()
-            .min_h(px(150.))
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .p(px(16.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(text(12., FontWeight::BOLD, MUTED, "PING, LIVE"))
-                    .child(text(13., FontWeight::BOLD, CYAN, if hidden { "IP HIDDEN".to_string() } else { address }))
-                    .child(pill("hide-ip", if hidden { "SHOW IP" } else { "HIDE IP" }, hidden).on_click(cx.listener(move |t, _: &ClickEvent, _, cx| t.set(cx, |st| st.hide_ip = !hidden))))
-                    .child(div().flex_1())
-                    .children((!all).then(|| legend(CYAN, "NORMAL ROUTE TO AMSTERDAM")))
-                    .child(legend(GREEN, "TO YOUR VPS")),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().w(px(48.)).flex_none().flex().flex_col().justify_between().children((0..4).map(|i| caption(format!("{:.0}MS", max * (3 - i) as f32 / 3.0)))))
-                    .child(div().flex_1().h_full().child(chart(direct, route, max))),
-            );
-        div().size_full().flex().flex_col().gap(px(14.)).child(self.header(s, cx)).child(self.banner(s)).child(status).child(tiles).child(chart_card)
+        let fact = |pic: &str, label: &str, value: String, extra: Option<String>, first: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .when(!first, |d| d.border_l_1().border_color(rgb(RULE)).pl(px(26.)))
+                .child(named(pic, label))
+                .child(div().flex().items_end().gap(px(9.)).child(text(27., FontWeight::SEMIBOLD, PAPER, value).line_height(px(36.))).children(extra.map(|e| small(e).pb(px(6.)))))
+        };
+        let key = |mark: Div, label: &str| div().flex().items_center().gap(px(7.)).child(mark).child(text(13., FontWeight::SEMIBOLD, SOFT, label.to_string()));
+        page.child(
+            div()
+                .flex_none()
+                .pt(px(20.))
+                .flex()
+                .items_end()
+                .justify_between()
+                .child(
+                    div()
+                        .child(div().flex().items_center().gap(px(10.)).child(named("bars", "Ping to your VPS")).child(small("Your in-game ping is higher")))
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(11.))
+                                .child(text(98., FontWeight::BOLD, PAPER, ping.map(|p| p.to_string()).unwrap_or_else(|| "--".into())).font_family("Arial").line_height(px(100.)))
+                                .child(div().pb(px(12.)).child(text(33., FontWeight::SEMIBOLD, PAPER, "ms").line_height(px(40.)))),
+                        ),
+                )
+                .child(
+                    div()
+                        .pr(px(9.))
+                        .pb(px(14.))
+                        .flex()
+                        .gap(px(18.))
+                        .children((!all).then(|| key(div().w(px(16.)).h(px(2.)).bg(rgb(SOFT)), "Normal route to Amsterdam")))
+                        .child(key(div().child(icon("cross", 13., LOST)), "Packet lost")),
+                ),
+        )
+        .child(graph(route, direct))
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .mt(px(18.))
+                .pt(px(18.))
+                .border_t_1()
+                .border_color(rgb(RULE))
+                .child(fact("packet", "Packet loss", loss.map(|l| format!("{:.1} %", l.1)).unwrap_or_else(|| "--".into()), loss.filter(|l| l.0 > l.1).map(|l| format!("was {:.0} %", l.0)), true))
+                .child(fact("data", "Data used", fmt_bytes(s.bytes), None, false))
+                .child(fact("clock", "Time connected", fmt_elapsed(s.since), None, false)),
+        )
     }
 }
 
 impl Render for Dashboard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.state.lock().unwrap().clone();
-        let page = if backend::is_live(&s) {
-            self.connected_screen(&s, cx)
-        } else if !s.connected && !backend::has_wireguard() {
+        let page = if !s.connected && !backend::has_wireguard() {
             self.install_screen(&s, cx)
         } else if !s.connected && (s.pinned.is_none() || self.show_setup) {
             if self.show_places { self.places_screen(&s, cx) } else { self.vps_screen(&s, window, cx) }
         } else {
-            self.connect_screen(&s, cx)
+            div().size_full().flex().gap(px(36.)).child(Self::choices(&s, cx)).child(self.console(&s, cx))
         };
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(linear_gradient(160., linear_color_stop(rgb(0x0b141c), 0.), linear_color_stop(rgb(BG), 1.)))
-            .text_color(rgb(TEXT))
-            .font_family("Bahnschrift")
-            .child(self.titlebar(&s))
-            .child(div().flex_1().min_h_0().px(px(22.)).py(px(4.)).child(page))
-            .child(
-                div()
-                    .h(px(26.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.))
-                    .child(text(11., FontWeight::NORMAL, MUTED, format!("Version {}  /  Open source, not made or endorsed by Riot Games  /  Made by", backend::VERSION)))
-                    .child(
-                        div()
-                            .id("made-by")
-                            .cursor_pointer()
-                            .hover(|st| st.opacity(0.8))
-                            .child(text(11., FontWeight::BOLD, GREEN, "aymenhamza.com"))
-                            .on_click(|_, _, cx| cx.open_url("https://aymenhamza.com")),
-                    ),
-            )
+            .bg(rgb(GROUND))
+            .text_color(rgb(PAPER))
+            .font_family("Segoe UI")
+            .child(self.header())
+            .child(div().flex_1().min_h_0().pl(px(29.)).pr(px(34.)).pt(px(24.)).pb(px(20.)).child(page))
+            .child(Self::footer())
     }
 }
 
@@ -770,10 +743,11 @@ fn main() {
     Application::new()
         .with_assets(widgets::Assets { base: widgets::assets_dir() })
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1120.), px(840.)), cx);
+            let bounds = Bounds::centered(None, size(px(1100.), px(760.)), cx);
             let handle = cx
                 .open_window(
                     WindowOptions {
+                        window_min_size: Some(size(px(1000.), px(700.))),
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
                         titlebar: Some(TitlebarOptions {
                             title: Some("LoL Route".into()),

@@ -328,7 +328,7 @@ fn connect_checked(state: &State) -> String {
     }
     // give the script time to take the tunnel down again and write down why
     wait(15, &|| last_error().is_some());
-    format!("Not connected (E): {}", last_error().unwrap_or_else(|| "the tunnel does not work. Press DISCONNECT.".into()))
+    format!("Not connected (E): {}", last_error().unwrap_or_else(|| "the tunnel does not work. Press Disconnect.".into()))
 }
 
 /// Bring the tunnel down and wait until it is gone.
@@ -460,7 +460,7 @@ pub fn setup_command(state: &State) -> Option<String> {
     let mut s = state.lock().unwrap();
     match result {
         Ok(c) => {
-            s.setup_msg = "Done. Paste it in the console of your VPS, copy the RELAYKEY1: line it prints, then press PASTE KEY.".into();
+            s.setup_msg = "Done. Paste it in the console of your VPS, copy the RELAYKEY1: line it prints, then press Paste key.".into();
             Some(c.trim().to_string())
         }
         Err(e) => {
@@ -476,7 +476,7 @@ pub fn import_key(state: State, clipboard: Option<String>) {
     // a terminal may have wrapped the key over several lines
     let key: String = clipboard.unwrap_or_default().split_whitespace().collect();
     if !key.starts_with("RELAYKEY1:") {
-        state.lock().unwrap().setup_msg = "That is not a relay key. Copy the whole line that starts with RELAYKEY1: and press PASTE KEY again.".into();
+        state.lock().unwrap().setup_msg = "That is not a relay key. Copy the whole line that starts with RELAYKEY1: and press Paste key again.".into();
         return;
     }
     if begin(&state, "SAVING", "Saving your key...") {

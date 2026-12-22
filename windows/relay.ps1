@@ -74,7 +74,7 @@ try {
     $Host.UI.RawUI.WindowTitle = 'LoL Route - setting up your VPS'
     if ($Server -notmatch $IpRe) { throw 'The address has to look like 203.0.113.5' }
     if ($User -notmatch '^[A-Za-z_][A-Za-z0-9_.-]{0,31}$') { throw 'That user name is not valid.' }
-    if (-not (Test-Path $Ssh)) { throw 'This PC has no SSH program. Use COPY SETUP COMMAND instead.' }
+    if (-not (Test-Path $Ssh)) { throw 'This PC has no SSH program. Use Copy setup command instead.' }
     $a = @('-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=15')
     if ($KeyPath) {
       if (-not (Test-Path -LiteralPath $KeyPath)) { throw 'The SSH key file was not found.' }
@@ -188,11 +188,11 @@ PersistentKeepalive = 25
     if ($noApp -ge 4) { Stop-WithReason 'The app was closed, so it was disconnected.' }
     if (Test-Path $GiveUp) {
       Remove-Item $GiveUp -ErrorAction SilentlyContinue
-      Stop-WithReason 'The relay stopped answering. You are back on your normal route. Press CONNECT to try again.'
+      Stop-WithReason 'The relay stopped answering. You are back on your normal route. Press Connect to try again.'
     }
     # WireGuard renews its connection every 2-3 minutes; much older means it is stuck
     if ((Get-HandshakeAge) -gt 240 -and (Get-Service $Svc -ErrorAction SilentlyContinue)) {
-      if (-not (Start-Tunnel)) { Stop-WithReason 'The connection got stuck and was switched off. Press CONNECT to try again.' }
+      if (-not (Start-Tunnel)) { Stop-WithReason 'The connection got stuck and was switched off. Press Connect to try again.' }
     }
   }
   exit 0

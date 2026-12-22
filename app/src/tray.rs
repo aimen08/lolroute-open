@@ -301,8 +301,8 @@ unsafe fn run() {
         let h = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), hinst, null());
         TRAY.store(h as isize, Relaxed);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), Relaxed);
-        ICON_OFF.store(load_icon("icon.ico") as isize, Relaxed);
-        let on = load_icon("icon-on.ico");
+        ICON_OFF.store(load_icon("icon-off.ico") as isize, Relaxed);
+        let on = load_icon("icon.ico");
         ICON_ON.store(if on.is_null() { ICON_OFF.load(Relaxed) } else { on as isize }, Relaxed);
         push_icon(h, NIM_ADD, true);
         SetTimer(h, 1, 1000, None);

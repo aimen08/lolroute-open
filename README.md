@@ -22,21 +22,21 @@ shared server: you are the only user of your relay.
 
 ## Set it up
 
-1. Open LoL Route and press **INSTALL** to get WireGuard.
-2. Type the IP address and user of your VPS, then press **SET UP MY VPS**. If SSH asks for a password,
+1. Open LoL Route and press **Install WireGuard** to get WireGuard.
+2. Type the IP address and user of your VPS, then press **Set up my VPS**. If SSH asks for a password,
    type it in the window that opens. The app never sees it.
 3. If your provider has its own firewall (Oracle, Google Cloud, AWS, Azure), allow **UDP port 51841** there.
-4. Press **CONNECT** before you play.
+4. Press **Connect** before you play.
 
-Cannot use SSH? Press **COPY SETUP COMMAND**, paste it in your provider's web console, copy the
-`RELAYKEY1:` line it prints and press **PASTE KEY**.
+Cannot use SSH? Press **Copy setup command**, paste it in your provider's web console, copy the
+`RELAYKEY1:` line it prints and press **Paste key**.
 
 ## Where your VPS should be
 
 **The route from you to the VPS matters most, then the distance from the VPS to the game servers.** Price and
 size hardly matter.
 
-Let the app find it: on the VPS screen, press **FIND THE BEST PLACE TO GET ONE**. It times 32 data centres of
+Let the app find it: on the VPS screen, press **Find the best place to get one**. It times 32 data centres of
 Google Cloud, Oracle Cloud, AWS, Hetzner, OVH, Vultr and DigitalOcean from your PC and puts the best on top.
 
 > **Run the test at the time you usually lag.** Off-peak, every place can look good and the result means little.
