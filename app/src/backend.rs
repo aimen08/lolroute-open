@@ -1,6 +1,11 @@
 //! Everything that is not drawing: shared state, settings, background probes, and the calls
 //! into windows/relay.ps1 (VPS setup, WireGuard install, tunnel up/down).
-use crate::{dup, net, places, widgets::HISTORY};
+use crate::{
+    dup,
+    games::{self, Road},
+    league, matches, net, places, split,
+    widgets::HISTORY,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -26,18 +31,27 @@ const GIVE_UP: u32 = 20;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// "lol" = only League's servers go through the relay; anything else = everything does, which
-    /// works for every game.
+    /// The game the VPS is for: an id from games.rs.
     pub game: String,
+    /// Discord takes the same road as the game.
+    pub voice: bool,
+    /// Choose a game by itself when it is opened.
+    pub follow: bool,
     /// City of the game servers, for the location test; empty = Amsterdam.
     pub target: String,
     /// Leave IP addresses out of the window, for screenshots.
     pub hide_ip: bool,
     /// What was typed on the VPS screen, for the next time.
     pub vps: Vps,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { game: "auto".into(), voice: true, follow: true, target: String::new(), hide_ip: false, vps: Vps::default() }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -56,8 +70,9 @@ impl Default for Vps {
 }
 
 impl Settings {
-    pub fn all_traffic(&self) -> bool {
-        self.game != "lol"
+    /// The kind of tunnel the chosen game needs.
+    pub fn road(&self) -> &'static str {
+        road(&self.game)
     }
     pub fn target(&self) -> &str {
         if self.target.is_empty() { places::TARGETS[0] } else { &self.target }
@@ -66,13 +81,45 @@ impl Settings {
         home().join("settings.json")
     }
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        std::fs::read_to_string(Self::path()).ok().and_then(|t| Self::read(&t)).unwrap_or_default()
+    }
+    fn read(text: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(text).ok()?;
+        let old = v["edition"].is_null();
+        let mut s: Self = serde_json::from_value(v).ok()?;
+        if old && s.game != "lol" {
+            s.game = "all".into(); // up to 0.3 there were two choices: League, or everything
+        }
+        s.game = games::by_id(&s.game).id.into();
+        Some(s)
     }
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(home());
-        if let Ok(text) = serde_json::to_string_pretty(self) {
+        let mut all = serde_json::to_value(self).unwrap_or_default();
+        all["edition"] = 4.into();
+        if let Ok(text) = serde_json::to_string_pretty(&all) {
             let _ = std::fs::write(Self::path(), text);
         }
+    }
+}
+
+/// The kind of tunnel a game needs, in relay.ps1's words: "lol" = Riot's networks, "split" = by program (split.rs),
+/// "all" = the whole PC.
+pub fn road(game: &str) -> &'static str {
+    match games::by_id(game).road {
+        Road::Riot => "lol",
+        Road::Program | Road::Any => "split",
+        Road::Whole => "all",
+    }
+}
+
+/// Who uses the VPS, for messages.
+pub fn who(game: &str) -> &'static str {
+    match game {
+        "auto" => "every game",
+        "all" => "all games and voice",
+        "pc" => "the whole PC",
+        id => games::by_id(id).name,
     }
 }
 
@@ -101,7 +148,7 @@ impl Relay {
         // script points WireGuard at the saved port.
         let any = UdpSocket::bind(("127.0.0.1", 0)).and_then(|s| s.local_addr()).map(|a| a.port()).unwrap_or(0);
         [self.local_port, 41898, 31898, 21898, any].into_iter().find_map(|port| {
-            let stats = dup::start(server, port, token).ok()?;
+            let stats = dup::start(server, port, token, true).ok()?;
             if port != self.local_port {
                 let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(Self::file()).ok()?).ok()?;
                 cfg["LocalPort"] = port.into();
@@ -118,7 +165,19 @@ pub struct Shared {
     /// None until a VPS is set up.
     pub pinned: Option<Relay>,
     pub direct: VecDeque<Option<u32>>,
+    /// Ping to the VPS, one a second.
     pub relay: VecDeque<Option<u32>>,
+    /// The number on the screen: League's own ping while it tells one (league.rs), else the way to the VPS.
+    pub shown: VecDeque<Option<u32>>,
+    pub ping_source: league::Source,
+    /// What League shows on the normal line on top of the ping to Amsterdam (an estimate).
+    pub direct_rest: Option<u32>,
+    /// The server the game is playing on, the ping all the way there, and the last matches.
+    pub matched: Option<games::Match>,
+    pub whole_way: Option<u32>,
+    pub matches: Vec<matches::Row>,
+    /// Options page: Windows' own settings, see tune.rs.
+    pub windows: crate::tune::Windows,
     pub connected: bool,
     pub base_bytes: u64,
     pub bytes: u64,
@@ -149,9 +208,9 @@ pub fn typical(hist: &VecDeque<Option<u32>>) -> Option<u32> {
     (ok.len() >= 3).then(|| ok[ok.len() / 2])
 }
 
-fn powershell(flags: u32, args: &[&str]) -> Command {
+fn powershell(script: PathBuf, flags: u32, args: &[&str]) -> Command {
     let mut c = Command::new("powershell");
-    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(crate::bundle::dir().join("relay.ps1")).args(args).creation_flags(flags);
+    c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script).args(args).creation_flags(flags);
     // Started from PowerShell 7, its module folders would be picked up by Windows PowerShell and break it.
     c.env_remove("PSModulePath");
     c
@@ -160,7 +219,15 @@ fn powershell(flags: u32, args: &[&str]) -> Command {
 /// Runs relay.ps1 with no window. `stdin` (if any) is how a key is handed over without appearing
 /// on a command line.
 fn run_script(args: &[&str], stdin: Option<&str>) -> Result<String, String> {
-    let mut child = powershell(CREATE_NO_WINDOW, args)
+    run_file(relay_script(), args, stdin)
+}
+
+fn relay_script() -> PathBuf {
+    crate::bundle::dir().join("relay.ps1")
+}
+
+pub fn run_file(script: PathBuf, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
+    let mut child = powershell(script, CREATE_NO_WINDOW, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -204,6 +271,12 @@ pub fn monitor(state: State) {
         })
         .unwrap_or(DIRECT_FALLBACK);
     let mut lost = 0;
+    // League's own ping, as its log tells it: one for the VPS, one for the normal line
+    let mut by_vps: Option<league::Tracker> = None;
+    let mut normal = league::Tracker::new(league::logs(), &home(), "normal", Some(league::NORMAL));
+    let match_file = home().join("matches.jsonl");
+    let mut recorder = matches::Recorder::new(match_file.clone());
+    state.lock().unwrap().matches = matches::load(&match_file);
     loop {
         let started = Instant::now();
         let relay_ip = state.lock().unwrap().pinned.as_ref().map(|r| r.server);
@@ -211,14 +284,44 @@ pub fn monitor(state: State) {
         // The path the game packets take. A plain ping may travel over another link, so it is not used.
         let relay = relay_ip.and_then(|ip| dup::path_ping(ip.into()));
         let bytes = net::adapter_bytes(TUNNEL);
+        let on = bytes.is_some();
+        let game = state.lock().unwrap().settings.game.clone();
+        let by_league = on && games::covers(&game, "lol") && (game == "lol" || games::is_open("lol"));
+        if let Some(ip) = relay_ip.map(|ip| ip.to_string()).filter(|ip| by_vps.as_ref().is_none_or(|l| l.relay != *ip)) {
+            by_vps = Some(league::Tracker::new(league::logs(), &home(), &ip, None));
+        }
+        let whole = by_vps.as_mut().and_then(|l| {
+            let ms = l.tick(relay.flatten().filter(|_| by_league));
+            (by_league && l.source == league::Source::Live).then_some(ms)
+        });
+        normal.tick(direct.filter(|_| !on));
+        let (matched, far) = (games::find_match(), games::whole_way());
+        let now = if games::is_open("lol") {
+            let ping = if by_league { whole.unwrap_or(relay.flatten()) } else { direct.and_then(|d| normal.whole(Some(d))) };
+            Some(matches::Second { game: games::by_id("lol").name.into(), server: None, ping, relay: by_league, whole: !by_league || whole.is_some() })
+        } else {
+            matched.map(|m| matches::Second { game: m.game.name.into(), server: m.city.map(Into::into), ping: relay.flatten().map(|n| far.unwrap_or(n).max(n)), relay: true, whole: far.is_some() })
+        };
+        let written = recorder.tick(now);
         {
             let mut s = state.lock().unwrap();
-            // In all-traffic mode this ping would go through the relay too, so it says nothing.
-            if !(s.connected && s.settings.all_traffic()) {
+            (s.matched, s.whole_way) = (matched, far);
+            if written {
+                s.matches = matches::load(&match_file);
+            }
+            s.direct_rest = by_league.then(|| normal.whole(Some(0))).flatten();
+            let source = if whole.is_some() { league::Source::Live } else { league::Source::Unknown };
+            if s.ping_source != source {
+                s.shown.clear(); // never two kinds of numbers in one graph
+            }
+            s.ping_source = source;
+            // With the whole PC in the tunnel this ping would go through the VPS too, so it says nothing.
+            if !(s.connected && s.settings.road() == "all") {
                 push(&mut s.direct, direct);
             }
             if let Some(r) = relay {
                 push(&mut s.relay, r);
+                push(&mut s.shown, whole.unwrap_or(r));
             }
             lost = if s.connected && relay == Some(None) { lost + 1 } else { 0 };
             if lost == GIVE_UP {
@@ -239,6 +342,7 @@ pub fn monitor(state: State) {
                         // the graph starts when the connection does
                         s.direct.clear();
                         s.relay.clear();
+                        s.shown.clear();
                     }
                     s.bytes = b.saturating_sub(s.base_bytes);
                 }
@@ -283,11 +387,12 @@ pub fn toggle(state: State) {
 /// A tunnel that does not work would cut the game off, so the relay has to answer before we
 /// connect, and the script removes the tunnel again if nothing comes through it.
 fn connect_checked(state: &State) -> String {
-    let (relay, all) = {
+    let (relay, game) = {
         let s = state.lock().unwrap();
         let Some(r) = s.pinned.clone() else { return "Set up your VPS first.".into() };
-        (r, s.settings.all_traffic())
+        (r, s.settings.game.clone())
     };
+    let kind = road(&game);
     let server = IpAddr::V4(relay.server);
     let say = |text: &str| state.lock().unwrap().message = text.into();
     let wait = |secs: u64, ok: &dyn Fn() -> bool| {
@@ -308,10 +413,16 @@ fn connect_checked(state: &State) -> String {
             format!("Not connected (B): no answer from your VPS. Allow UDP port {} in your VPS provider's firewall.", relay.port)
         };
     }
+    split::close();
+    if kind == "split" {
+        if let Err(e) = split_keys().and_then(split_aim) {
+            return format!("Not connected (K): {e}");
+        }
+    }
     let before = dup::heard(server).unwrap_or(0);
     let _ = std::fs::remove_file(home().join("last-error.log"));
     let _ = std::fs::remove_file(home().join("give-up"));
-    let up = ["up", "-Scope", if all { "all" } else { "lol" }];
+    let up = ["up", "-Scope", kind];
     say("Approve the Windows admin prompt...");
     if run_script(&up, None).is_err() {
         say("Windows needs your OK. Press Yes this time...");
@@ -324,11 +435,134 @@ fn connect_checked(state: &State) -> String {
     }
     say("Checking that your game can get through...");
     if wait(75, &|| dup::heard(server).unwrap_or(0) > before || last_error().is_some()) && last_error().is_none() {
-        return if all { "Connected: all traffic now goes through your VPS" } else { "Connected: League now goes through your VPS" }.into();
+        return format!("Connected: {} now through your VPS", who(&game));
+    }
+    if kind == "split" && last_error().is_none() {
+        // the script only sees the tunnel inside this PC, so it has to be told
+        let _ = std::fs::write(home().join("give-up"), "");
     }
     // give the script time to take the tunnel down again and write down why
     wait(15, &|| last_error().is_some());
     format!("Not connected (E): {}", last_error().unwrap_or_else(|| "the tunnel does not work. Press Disconnect.".into()))
+}
+
+/// Another game. While connected the script that watches the tunnel changes it over when the new one needs another
+/// kind of tunnel, so Windows does not ask again; the old one comes back when the new one does not start.
+pub fn change(state: &State, game: &'static str) {
+    let old = {
+        let mut s = state.lock().unwrap();
+        let old = games::by_id(&s.settings.game).id;
+        if s.busy.is_some() || old == game {
+            return;
+        }
+        if !s.connected || road(old) == road(game) {
+            s.settings.game = game.into();
+            s.settings.save();
+            games::choose(game, s.settings.voice);
+            s.message.clear();
+            return;
+        }
+        s.busy = Some("SWITCHING");
+        s.message = format!("Changing to {}...", who(game));
+        old
+    };
+    let state = state.clone();
+    thread::spawn(move || {
+        let end = |g: &'static str, why: String| {
+            let mut s = state.lock().unwrap();
+            s.settings.game = g.into();
+            s.settings.save();
+            games::choose(g, s.settings.voice);
+            s.busy = None;
+            s.message = why;
+        };
+        let wait = |secs: u64, ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(secs) {
+                if ok() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            false
+        };
+        // the keys are fetched before anything changes, so that the two tunnels follow each other at once
+        let keys = |g: &str| if road(g) == "split" { split_keys().map(Some) } else { Ok(None) };
+        let (next, back) = match (keys(game), keys(old)) {
+            (Ok(n), Ok(b)) => (n, b),
+            (Err(e), _) | (_, Err(e)) => return end(old, format!("Not changed: {e}")),
+        };
+        let aim = |k: Option<split::Keys>| match k {
+            Some(k) => split_aim(k).is_ok(),
+            None => {
+                split::close();
+                true
+            }
+        };
+        let (ask, answer) = (home().join("switch"), home().join("switched"));
+        let _ = std::fs::remove_file(&answer);
+        let written = std::fs::write(ask.with_extension("new"), road(game)).and_then(|_| std::fs::rename(ask.with_extension("new"), &ask));
+        // the script looks every second; when it does not, the request must not wait there for later
+        if written.is_err() || (!wait(10, &|| !ask.exists()) && std::fs::remove_file(&ask).is_ok()) {
+            return end(old, "Not changed: press Disconnect, then connect again.".into());
+        }
+        let server = Relay::load().map(|r| IpAddr::V4(r.server));
+        let heard = || server.and_then(dup::heard).unwrap_or(0);
+        {
+            let mut s = state.lock().unwrap();
+            s.settings.game = game.into();
+            games::choose(game, s.settings.voice);
+            s.message = "Switching. Your game waits a few seconds...".into();
+        }
+        let ready = aim(next);
+        let before = heard();
+        wait(120, &|| answer.exists() || last_error().is_some());
+        thread::sleep(Duration::from_millis(100)); // the answer is written in one go, but not in no time
+        let used = std::fs::read_to_string(&answer).unwrap_or_default().trim().to_string();
+        let _ = std::fs::remove_file(&answer);
+        if used == road(game) {
+            // the tunnel "split" ends in this app, so only the VPS itself can tell that it works
+            if ready && (used != "split" || wait(20, &|| heard() > before)) {
+                end(game, format!("Connected: {} now through your VPS", who(game)))
+            } else {
+                end(game, "Your VPS gives no answer. Press Disconnect before you play.".into())
+            }
+        } else if used == road(old) {
+            aim(back);
+            end(old, "Not changed: the tunnel did not start.".into());
+        } else {
+            split::close();
+            end(old, last_error().unwrap_or_else(|| "The change did not finish. Press Disconnect, then Connect.".into()));
+        }
+    });
+}
+
+/// The keys for split.rs, from the script. Works without internet.
+fn split_keys() -> Result<split::Keys, String> {
+    read_keys(&run_script(&["keys"], None)?).ok_or_else(|| "The saved keys are damaged.".into())
+}
+
+fn read_keys(text: &str) -> Option<split::Keys> {
+    let v: serde_json::Value = serde_json::from_str(text.trim()).ok()?;
+    let key = |name: &str| {
+        let hex = v[name].as_str().filter(|h| h.len() == 64 && h.is_ascii())?;
+        let bytes: Vec<u8> = (0..32).filter_map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect();
+        bytes.try_into().ok()
+    };
+    Some(split::Keys { app: key("App")?, pc: key("Pc")?, mine: key("Mine")?, relay: key("Relay")? })
+}
+
+/// Send games to the VPS from now on.
+fn split_aim(keys: split::Keys) -> Result<(), String> {
+    let r = Relay::load().ok_or("Set up your VPS first.")?;
+    split::aim(r.local_port, r.server, keys, Box::new(split_keys))
+}
+
+/// The app was started again, maybe while connected: be there when WireGuard speaks.
+pub fn split_wait() {
+    if let Some(r) = Relay::load() {
+        split::start_quietly(r.local_port, r.server, Box::new(split_keys));
+    }
 }
 
 /// Bring the tunnel down and wait until it is gone.
@@ -344,6 +578,9 @@ pub fn disconnect_blocking(state: &State) -> bool {
                 break;
             }
         }
+    }
+    if gone {
+        split::close();
     }
     let mut s = state.lock().unwrap();
     s.busy = None;
@@ -415,6 +652,7 @@ fn adopt_key(state: &State) -> Result<String, String> {
     let relay = Relay::load().ok_or("The key could not be saved.")?;
     let mut s = state.lock().unwrap();
     s.relay.clear();
+    s.shown.clear();
     s.pinned = Some(relay); // the window starts the packet copier for it
     s.message = "Your VPS is ready".into();
     Ok("Done. Your VPS is ready.".into())
@@ -446,7 +684,7 @@ pub fn setup_vps(state: State) {
         if !vps.key_file.is_empty() {
             args.extend(["-KeyPath", vps.key_file.as_str()]);
         }
-        let status = powershell(CREATE_NEW_CONSOLE, &args).status().map_err(|e| format!("cannot start PowerShell: {e}"))?;
+        let status = powershell(relay_script(), CREATE_NEW_CONSOLE, &args).status().map_err(|e| format!("cannot start PowerShell: {e}"))?;
         if !status.success() {
             return Err(last_error().unwrap_or_else(|| "Setup was stopped before it finished.".into()));
         }
@@ -482,5 +720,36 @@ pub fn import_key(state: State, clipboard: Option<String>) {
     if begin(&state, "SAVING", "Saving your key...") {
         let st = state.clone();
         finish(state, move || run_script(&["import"], Some(&key)).and_then(|_| adopt_key(&st)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_the_choice_of_older_versions() {
+        let game = |text: &str| Settings::read(text).unwrap().game;
+        assert_eq!((game(r#"{"game":"lol"}"#), game(r#"{"game":"all"}"#), game(r#"{"game":""}"#)), ("lol".into(), "all".into(), "all".into()));
+        assert_eq!((game(r#"{"game":"pc","edition":4}"#), game(r#"{"game":"cs2","edition":4}"#)), ("pc".into(), "cs2".into()));
+        let s = Settings::read(r#"{"game":"lol","vps":{"ip":"203.0.113.5","user":"ubuntu","key_file":""}}"#).unwrap();
+        assert!(s.voice && s.follow && s.vps.user == "ubuntu");
+        assert!(Settings::read("nonsense").is_none());
+    }
+
+    #[test]
+    fn every_game_has_a_road() {
+        assert_eq!(["lol", "val", "fc", "auto", "all", "pc"].map(road), ["lol", "lol", "split", "split", "split", "all"]);
+        let script = include_str!("../../windows/relay.ps1");
+        assert!(script.contains("[ValidateSet('lol', 'split', 'all')]") && script.contains(&format!("$SplitPort   = {}", split::PORT)));
+    }
+
+    #[test]
+    fn reads_the_keys_of_the_script() {
+        let hex = |n: u8| format!("{n:02X}").repeat(32);
+        let text = format!(r#"{{"App":"{}","Pc":"{}","Mine":"{}","Relay":"{}"}}"#, hex(1), hex(2), hex(3), hex(255));
+        let k = read_keys(&text).unwrap();
+        assert_eq!((k.app, k.pc, k.mine, k.relay), ([1; 32], [2; 32], [3; 32], [255; 32]));
+        assert!(read_keys(&text.replace(&hex(3), "03")).is_none() && read_keys("").is_none());
     }
 }

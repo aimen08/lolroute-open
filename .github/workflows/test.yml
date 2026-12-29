@@ -27,6 +27,9 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustc --edition 2024 --test app/src/dup.rs -o dup_test.exe; ./dup_test.exe
       - run: rustc --edition 2024 --test app/src/places.rs -o places_test.exe; ./places_test.exe
+      - run: pwsh tests/test_tunnel.ps1
+      - run: cargo test --release
+        working-directory: app
       - run: cargo build --release
         working-directory: app
       - uses: actions/upload-artifact@v4

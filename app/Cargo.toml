@@ -1,23 +1,28 @@
 [package]
 name = "lolroute"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "Routes game traffic through your own VPS to get around bad evening routes"
 
 [dependencies]
+boringtun = { version = "0.7.1", default-features = false }
 gpui = "0.2.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",
+  "Win32_System_Com",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_IO",
   "Win32_System_LibraryLoader",
   "Win32_System_Registry",
+  "Win32_System_SystemInformation",
   "Win32_System_Threading",
   "Win32_Security",
   "Win32_UI_Shell",

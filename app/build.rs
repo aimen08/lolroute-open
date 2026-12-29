@@ -26,7 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets");
     let mut list = Vec::new();
     collect(&assets, &assets, &mut list);
-    for (name, file) in [("relay.ps1", "../windows/relay.ps1"), ("install.sh", "../server/install.sh")] {
+    for (name, file) in [("relay.ps1", "../windows/relay.ps1"), ("tune.ps1", "../windows/tune.ps1"), ("install.sh", "../server/install.sh")] {
         println!("cargo:rerun-if-changed={file}");
         list.push(entry(name, &root.join(file)));
     }

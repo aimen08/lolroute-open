@@ -10,7 +10,8 @@ One file, no installer. Windows may warn about an unknown publisher because the 
 Lag every evening, while the rest of the day is fine? Your provider's link to the game servers may be
 jammed. LoL Route sends your game through **your own VPS** on a better route, and repairs packet loss on the way.
 
-**Works with all online games**: League of Legends, Valorant, FC, CS2, Fortnite and the rest.
+**Works with all online games.** 70 of them are in the list by name, League of Legends, Valorant, FC 27, CS2 and
+Fortnite among them, and there is a choice for every other game.
 
 It is a Windows app plus a small relay that it installs on your VPS for you. There is no account and no
 shared server: you are the only user of your relay.
@@ -26,7 +27,7 @@ shared server: you are the only user of your relay.
 2. Type the IP address and user of your VPS, then press **Set up my VPS**. If SSH asks for a password,
    type it in the window that opens. The app never sees it.
 3. If your provider has its own firewall (Oracle, Google Cloud, AWS, Azure), allow **UDP port 51841** there.
-4. Press **Connect** before you play.
+4. Choose your game, or leave it on **Automatic**, and press **Connect** before you play.
 
 Cannot use SSH? Press **Copy setup command**, paste it in your provider's web console, copy the
 `RELAYKEY1:` line it prints and press **Paste key**.
@@ -69,12 +70,32 @@ evening, so run the test yourself before you pay.
 | **Port picking** | Providers spread traffic over several links by port number. The app times 24 ports all the time and uses the 3 fastest. |
 | **Three copies** | Each small packet is sent three times, 5 ms apart. A packet is only lost when all three are. |
 
-- **All games** (the default) sends everything on your PC through the VPS, so it works with any game. Downloads and
-  videos use your VPS traffic too: pause big downloads while you play.
-- **League only** sends just Riot's network through the VPS. Everything else stays on your normal route.
+What goes through your VPS depends on what you choose in the list:
+
+| Choice | Through your VPS | The rest of the PC |
+|---|---|---|
+| **Automatic** (the default) | Whichever game of the list you open | Normal line |
+| **League of Legends**, **Valorant** | Riot's game servers only | Normal line |
+| **Any other game in the list** | Only that game, found by its program | Normal line |
+| **Any other game** | Every game and voice chat (UDP) | Web pages and downloads on the normal line |
+| **Whole PC** | Everything, downloads too | Nothing |
+
+- Discord can take the same road as your game. You can switch that off under **Options**.
+- Most games play over UDP. The few that use TCP, such as Minecraft Java and Guild Wars 2, need **Whole PC**.
+- While a game is open, downloads on this PC are held to 32 Mbit/s, so they do not fill your router's queue. Not with
+  League, Valorant or Whole PC chosen by name.
 - The tunnel is removed by itself when the relay stops answering or the app closes, so your game is not cut off.
 
 The ping in the app is the one to your VPS. Your in-game ping is that plus the way from the VPS to the game server.
+During a League match the app shows League's own number, which it reads from the log file League writes.
+
+## What else is in it
+
+- **Matches**: the usual ping, the slowest moments and the packet loss of every match, kept only on your PC.
+- **Switch port**: moves your game to a faster port by hand when one gets slow.
+- **Windows settings** (optional): power plan, DNS, packet size, Game Mode and network priority. Your old values are
+  kept, and **Put all back** restores them.
+- A tray icon with a green dot while you are connected.
 
 ## Good to know
 
@@ -97,11 +118,16 @@ The result is one file, `app/target/release/lolroute.exe`.
 
 | Folder | Contents |
 |---|---|
-| `app/` | The Windows app (Rust, GPUI). `src/dup.rs` is the packet copier and port picker, `src/places.rs` the location test. |
+| `app/src/dup.rs` | The packet copier and port picker. |
+| `app/src/games.rs` | The list of games and their program names. Add yours here. |
+| `app/src/split.rs`, `direct.rs` | Send the game to the VPS and everything else over the normal line. |
+| `app/src/places.rs` | The location test. |
 | `windows/relay.ps1` | VPS setup, WireGuard install, connect and disconnect. Built into the app. |
+| `windows/tune.ps1` | The Windows settings. Built into the app. |
 | `server/install.sh` | The whole relay in one script. Built into the app. |
-| `tests/` | Tests. The ones for the app are inside `app/src/dup.rs` and `app/src/places.rs`. |
+| `tests/` | Tests for the relay and the tunnel. The ones for the app are in `app/src` (`cargo test`). |
 
 ## Licence
 
-[MIT](LICENSE). LoL Route is not made, endorsed or sponsored by Riot Games. League of Legends is a trademark of Riot Games, Inc.
+[MIT](LICENSE). LoL Route is not made, endorsed or sponsored by Riot Games or the maker of any other game. League of Legends is
+a trademark of Riot Games, Inc. All other names belong to their owners.

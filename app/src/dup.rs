@@ -1,4 +1,4 @@
-//! Packet duplicator, PC side (the server side is inside server/install.sh).
+//! Packet duplicator, PC side (the server side is server/install.sh).
 //!
 //! WireGuard is pointed at 127.0.0.1:<local port>. Every packet it sends is forwarded to the
 //! server three times, a few milliseconds apart; packets coming back arrive three times and the
@@ -7,7 +7,8 @@
 //! Fast paths: the provider spreads traffic over several links and picks the link from the packet's
 //! addresses AND ports. In the evening some links are jammed (300 ms) while others are clear
 //! (40 ms). So we open many sockets (= many source ports), keep timing each one against the
-//! server, and send the copies through the three fastest.
+//! server, and send the copies through the three fastest. During a game they stay the same: only when
+//! the game has clearly felt a slow line for a few seconds are others taken.
 //!
 //! Wire format: 8-byte shared token | 4-byte session id | 4-byte sequence number | WireGuard packet
 //! Timing probe: same header with session "PING"; the server sends it straight back.
@@ -34,17 +35,34 @@ const GAP: Duration = Duration::from_millis(5);
 const WINDOW: usize = 4096;
 const REPORT_EVERY: Duration = Duration::from_secs(20);
 const PROBE: &[u8; 4] = b"PING";
-/// Source ports tried.
+/// Source ports tried against a server that answers probes.
 const PATHS: usize = 24;
-/// How often a path in use / a spare path is timed.
-const PROBE_ACTIVE: Duration = Duration::from_millis(1000);
-const PROBE_SPARE: Duration = Duration::from_millis(2000);
+/// How often a path in use / a spare path is timed: during a game, and (to save traffic) when nothing is played.
+const PROBE_GAME: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(2000)];
+const PROBE_IDLE: [Duration; 2] = [Duration::from_millis(1000), Duration::from_millis(5000)];
+/// All paths at the start, and as soon as the path in use turns bad, so the choice is made on fresh numbers.
+const PROBE_HURRY: Duration = Duration::from_millis(500);
+/// A probe without an answer for this long is lost. Until then it counts as "at least this slow".
+const LOST_AFTER: Duration = Duration::from_millis(1000);
+const TICK: Duration = Duration::from_millis(50);
+/// More packets than this in the last second = a game is on.
+const GAME_PPS: u32 = 10;
 /// Timing results remembered per path.
 const HIST: usize = 5;
 /// A new path must be this much better (ms) to replace one in use, so we do not hop around.
-const STICKY: f32 = 8.0;
+const STICKY: f32 = 2.0;
+/// During a game the paths are only changed when another choice has been this much better (ms) for this long.
+const BIG: f32 = 30.0;
+const LASTING: Duration = Duration::from_secs(3);
+/// One of the three that is bad while the others still carry the game may wait longer.
+const SPARE_BAD: Duration = Duration::from_secs(10);
 /// Copies only use a second/third path that is at most this much slower than the best one.
 const SPREAD: f32 = 40.0;
+/// "Switch port": how long all ports are timed before choosing, how much slower than now the new ones may be (ms),
+/// and how long the choice then stands while nothing is played.
+const TEST: Duration = Duration::from_millis(4000);
+const NO_WORSE: u32 = 3;
+const HOLD: Duration = Duration::from_secs(30);
 /// Value of a stat that has no fresh measurement.
 pub const NONE: u32 = u32::MAX;
 /// Value of `Stats::rtt` when the latest probe got no answer.
@@ -60,6 +78,52 @@ pub struct Stats {
     pub rtt: AtomicU32,
     /// Tunnel packets (not probes) received from the server: proof that the tunnel itself works.
     pub heard: AtomicU32,
+    /// The "Switch port" button.
+    pub switch: Mutex<Switch>,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub enum Switch {
+    #[default]
+    Idle,
+    Asked,
+    Testing,
+    /// Ping to the relay before and after. Not moved = the other ports were slower.
+    Done { from: u32, to: u32, moved: bool, at: Instant },
+}
+
+impl Stats {
+    /// Time all ports again and move to three others, unless those are slower.
+        pub fn switch_port(&self) {
+        let mut s = self.switch.lock().unwrap();
+        if !matches!(*s, Switch::Asked | Switch::Testing) {
+            *s = Switch::Asked;
+        }
+    }
+}
+
+/// Windows slows down programs without a visible window, and that is what this is during a game. Ask it not to.
+#[cfg(windows)]
+pub fn stay_fast() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(process: isize, class: i32, info: *const u32, size: u32) -> i32;
+    }
+    // ProcessPowerThrottling: version 1; control execution speed (1) and timer resolution (4); both off
+    let info: [u32; 3] = [1, 1 | 4, 0];
+    unsafe { SetProcessInformation(GetCurrentProcess(), 4, info.as_ptr(), 12) };
+}
+
+/// The threads that carry game packets go before ordinary work of other programs. They do very little.
+#[cfg(windows)]
+pub fn go_first() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    unsafe { SetThreadPriority(GetCurrentThread(), 2) }; // THREAD_PRIORITY_HIGHEST
 }
 
 /// Running duplicators by server address, so the dashboard can show the ping of the real path.
@@ -98,15 +162,45 @@ impl Path {
             self.hist.pop_front();
         }
     }
-    /// Typical ping plus a penalty for lost probes; lower is better.
+    /// How long the probe on its way has been out, if that is already clearly longer than usual.
+    fn late(&self) -> Option<f32> {
+        let out = self.waiting?.1.elapsed().as_secs_f32() * 1000.0;
+        (out > self.usual()? + 25.0).then_some(out)
+    }
+    fn usual(&self) -> Option<f32> {
+        middle(self.hist.iter().flatten().copied().collect())
+    }
+    /// The last few timings, a late one included; a lost one counts as very slow.
+    fn recent(&self) -> Option<f32> {
+        let known = self.hist.iter().rev().map(|m| m.unwrap_or(LOST_AFTER.as_millis() as f32));
+        middle(self.late().into_iter().chain(known).take(3).collect())
+    }
+    /// Lower is better. Usual ping, or the last few timings when those are worse: leaving a path that
+    /// turns bad takes two slow timings, coming back takes longer. One lost probe alone costs little.
     fn score(&self) -> f32 {
-        let mut ok: Vec<f32> = self.hist.iter().flatten().copied().collect();
-        if ok.is_empty() {
-            return f32::MAX;
-        }
-        ok.sort_by(f32::total_cmp);
-        let lost = (self.hist.len() - ok.len()) as f32 / self.hist.len() as f32;
-        ok[ok.len() / 2] + 200.0 * lost
+        let (Some(usual), Some(recent)) = (self.usual(), self.recent()) else { return f32::MAX };
+        let lost = self.hist.iter().filter(|m| m.is_none()).count() as f32 / self.hist.len() as f32;
+        usual.max(recent) + 100.0 * lost
+    }
+    /// The path in use is getting slow: time all the others now.
+    fn trouble(&self) -> bool {
+        self.late().is_some() || matches!((self.hist.back(), self.usual()), (Some(Some(l)), Some(u)) if *l > u + 25.0) || self.hist.back() == Some(&None)
+    }
+}
+
+fn middle(mut v: Vec<f32>) -> Option<f32> {
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() / 2).copied()
+}
+
+/// The ping the game gets: of the copies of a packet the first one to arrive counts.
+fn felt(paths: &[Path], via: [usize; COPIES]) -> u32 {
+    let first = via.iter().enumerate().filter(|(k, i)| !via[..*k].contains(i));
+    let ms = first.filter_map(|(k, i)| paths[*i].recent().map(|ms| ms + if k == 2 { 2.0 * GAP.as_millis() as f32 } else { 0.0 }));
+    match ms.min_by(f32::total_cmp) {
+        None => NONE,
+        Some(ms) if ms >= LOST_AFTER.as_millis() as f32 => LOST,
+        Some(ms) => ms.round() as u32,
     }
 }
 
@@ -124,6 +218,40 @@ fn choose(paths: &[Path], current: [usize; COPIES]) -> [usize; COPIES] {
     let best = rank[0].1;
     let limit = paths[best].score() + SPREAD;
     std::array::from_fn(|k| rank.get(k).filter(|r| paths[r.1].score() <= limit).map(|r| r.1).unwrap_or(best))
+}
+
+/// Keeps the paths of a game the same, short spikes or not.
+#[derive(Default)]
+struct Calm {
+    slow: Option<Instant>,
+    bad: [Option<Instant>; COPIES],
+}
+
+impl Calm {
+    fn next(&mut self, paths: &[Path], via: [usize; COPIES], free: bool) -> [usize; COPIES] {
+        let best = choose(paths, via);
+        if free {
+            *self = Self::default();
+            return best;
+        }
+        let ms = |v| match felt(paths, v) {
+            NONE | LOST => LOST_AFTER.as_millis() as f32,
+            ms => ms as f32,
+        };
+        let since = |mark: &mut Option<Instant>, is: bool| if is { mark.get_or_insert_with(Instant::now).elapsed() } else { *mark = None; Duration::ZERO };
+        if since(&mut self.slow, ms(via) > ms(best) + BIG) >= LASTING {
+            *self = Self::default();
+            return best;
+        }
+        let mut next = via;
+        for k in 0..COPIES {
+            if since(&mut self.bad[k], ms([via[k]; COPIES]) > ms(best) + BIG) >= SPARE_BAD {
+                self.bad[k] = None;
+                next[k] = best.into_iter().find(|b| !next.contains(b)).unwrap_or(best[0]);
+            }
+        }
+        next
+    }
 }
 
 /// One way to the server: a socket with its own source port.
@@ -146,21 +274,28 @@ fn session_id() -> [u8; 4] {
     (n ^ std::process::id().rotate_left(16)).to_be_bytes()
 }
 
-pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<Arc<Stats>> {
+/// `probe`: the server answers timing probes, so look for the fastest source ports.
+pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8], probe: bool) -> io::Result<Arc<Stats>> {
+    #[cfg(windows)]
+    stay_fast();
+    let sent = Arc::new(AtomicU32::new(0));
     let local = Arc::new(UdpSocket::bind(("127.0.0.1", local_port))?);
-    let socks = Arc::new((0..PATHS).map(|_| open(server).map(Mutex::new)).collect::<io::Result<Vec<_>>>()?);
-    let stats = Arc::new(Stats { raw: AtomicU32::new(NONE), repaired: AtomicU32::new(NONE), rtt: AtomicU32::new(NONE), heard: AtomicU32::new(0) });
+    let to = vec![server; if probe { PATHS } else { 1 }];
+    let socks = Arc::new(to.iter().map(|a| open(*a).map(Mutex::new)).collect::<io::Result<Vec<_>>>()?);
+    let stats = Arc::new(Stats { raw: AtomicU32::new(NONE), repaired: AtomicU32::new(NONE), rtt: AtomicU32::new(NONE), heard: AtomicU32::new(0), switch: Mutex::default() });
     let wg_addr: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
     let active = Arc::new(Mutex::new([0usize; COPIES]));
-    let paths = Arc::new(Mutex::new(vec![Path::default(); PATHS]));
+    let paths = Arc::new(Mutex::new(vec![Path::default(); to.len()]));
     let (later, queue) = mpsc::channel::<(Instant, usize, Vec<u8>)>();
     let (arrived, incoming) = mpsc::channel::<Vec<u8>>();
 
     // PC -> server: send now over the fastest path, and queue the other copies
     {
-        let (local, socks, wg_addr, active) = (local.clone(), socks.clone(), wg_addr.clone(), active.clone());
+        let (local, socks, wg_addr, active, sent) = (local.clone(), socks.clone(), wg_addr.clone(), active.clone(), sent.clone());
         let session = session_id();
         thread::spawn(move || {
+            #[cfg(windows)]
+            go_first();
             let mut buf = [0u8; 2048];
             let mut seq: u32 = 0;
             loop {
@@ -173,8 +308,14 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
                 pkt.extend_from_slice(&buf[..n]);
                 seq = seq.wrapping_add(1);
                 let via = *active.lock().unwrap();
+                sent.fetch_add(1, Ordering::Relaxed);
                 let _ = current(&socks, via[0]).send(&pkt);
                 for extra in 1..(if n <= SMALL { COPIES } else { 1 }) {
+                    if extra == 1 && via[1] != via[0] {
+                        // another path can not lose it for the same reason, so no need to wait
+                        let _ = current(&socks, via[1]).send(&pkt);
+                        continue;
+                    }
                     let _ = later.send((Instant::now() + GAP * extra as u32, via[extra], pkt.clone()));
                 }
             }
@@ -184,6 +325,8 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
     {
         let socks = socks.clone();
         thread::spawn(move || {
+            #[cfg(windows)]
+            go_first();
             for (due, via, pkt) in queue {
                 thread::sleep(due.saturating_duration_since(Instant::now()));
                 let _ = current(&socks, via).send(&pkt);
@@ -191,9 +334,11 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
         });
     }
     // one receiver per path: probe answers are timed here, everything else goes on to be sorted
-    for i in 0..PATHS {
+    for i in 0..to.len() {
         let (socks, paths, arrived) = (socks.clone(), paths.clone(), arrived.clone());
         thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+            #[cfg(windows)]
+            go_first();
             let mut buf = [0u8; 2048];
             loop {
                 let n = match current(&socks, i).recv(&mut buf) {
@@ -221,21 +366,45 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
         })?;
     }
     // time the paths and keep the fastest ones in use
-    {
+    if probe {
         let (socks, paths, active, stats) = (socks.clone(), paths.clone(), active.clone(), stats.clone());
         thread::spawn(move || {
             let started = Instant::now();
+            let mut calm = Calm::default();
+            // "Switch port": since when the ports are being timed for it, and when the last choice was made
+            let (mut test, mut chosen): (Option<Instant>, Option<Instant>) = (None, None);
             let mut num = 0u32;
+            let (mut before, mut counted, mut game) = (0, Instant::now(), false);
             loop {
+                if counted.elapsed().as_secs() >= 1 {
+                    let now = sent.load(Ordering::Relaxed);
+                    (game, before, counted) = (now.wrapping_sub(before) > GAME_PPS, now, Instant::now());
+                }
                 let via = *active.lock().unwrap();
                 let mut due = Vec::new();
                 let mut renew = Vec::new();
+                let asked = matches!(*stats.switch.lock().unwrap(), Switch::Asked);
                 {
                     let mut paths = paths.lock().unwrap();
+                    if asked {
+                        *stats.switch.lock().unwrap() = Switch::Testing;
+                        test = Some(Instant::now());
+                        // the slow ones that are not in use make room for new ports
+                        let best = paths.iter().map(Path::score).fold(f32::MAX, f32::min);
+                        for (i, p) in paths.iter_mut().enumerate().filter(|(i, _)| !via.contains(i)) {
+                            if p.score() > best + 10.0 {
+                                *p = Path { last: Some(Instant::now() + Duration::from_millis(1000)), ..Path::default() };
+                                renew.push(i);
+                            }
+                        }
+                    }
+                    let hurry = started.elapsed().as_secs() < 5 || test.is_some() || paths[via[0]].trouble();
+                    let [active, spare] = if game { PROBE_GAME } else { PROBE_IDLE };
                     for (i, p) in paths.iter_mut().enumerate() {
                         // all of them quickly at first, so a good path is found within seconds
-                        let every = if via.contains(&i) || started.elapsed().as_secs() < 5 { PROBE_ACTIVE } else { PROBE_SPARE };
-                        if p.last.is_some_and(|t| t.elapsed() < every) {
+                        let every = if hurry { spare.min(PROBE_HURRY) } else if via.contains(&i) { active } else { spare };
+                        let out = p.waiting.is_some_and(|w| w.1.elapsed() < LOST_AFTER);
+                        if out || p.last.is_some_and(|t| t.elapsed() < every) {
                             continue;
                         }
                         if p.waiting.take().is_some() {
@@ -243,7 +412,7 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
                             if p.dead % HIST == 0 {
                                 // Dead for a while, e.g. after changing Wi-Fi: start over with a new
                                 // socket, and let its receiver switch over before timing it.
-                                p.last = Some(Instant::now() + Duration::from_millis(500));
+                                p.last = Some(Instant::now() + Duration::from_millis(1000));
                                 renew.push(i);
                                 continue;
                             }
@@ -255,7 +424,7 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
                     }
                 }
                 for i in renew {
-                    if let Ok(s) = open(server) {
+                    if let Ok(s) = open(to[i]) {
                         *socks[i].lock().unwrap() = s;
                     }
                 }
@@ -271,16 +440,28 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
                     }
                     let _ = current(&socks, i).send(&pkt);
                 }
-                thread::sleep(Duration::from_millis(200));
+                thread::sleep(TICK);
                 let paths = paths.lock().unwrap();
-                let next = choose(&paths, via);
-                *active.lock().unwrap() = next;
-                let now = match paths[next[0]].hist.back() {
-                    Some(Some(ms)) => ms.round() as u32,
-                    Some(None) => LOST,
-                    None => NONE,
+                // nobody notices a change while nothing is played, so then the best ones are taken at once
+                let next = match test {
+                    Some(t) if t.elapsed() < TEST => via,
+                    Some(_) => {
+                        let mut others = paths.clone();
+                        via.iter().for_each(|i| others[*i] = Path::default());
+                        let new = choose(&others, via);
+                        let (from, to) = (felt(&paths, via), felt(&paths, new));
+                        let moved = new != via && to < LOST && to <= from.saturating_add(NO_WORSE);
+                        *stats.switch.lock().unwrap() = Switch::Done { from, to, moved, at: Instant::now() };
+                        (test, chosen, calm) = (None, Some(Instant::now()), Calm::default());
+                        if moved { new } else { via }
+                    }
+                    None => {
+                        let held = chosen.is_some_and(|t| t.elapsed() < HOLD);
+                        calm.next(&paths, via, (!game && !held) || started.elapsed().as_secs() < 5)
+                    }
                 };
-                stats.rtt.store(now, Ordering::Relaxed);
+                *active.lock().unwrap() = next;
+                stats.rtt.store(felt(&paths, next), Ordering::Relaxed);
             }
         });
     }
@@ -288,6 +469,8 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
     {
         let stats = stats.clone();
         thread::spawn(move || {
+            #[cfg(windows)]
+            go_first();
             let mut session = [0u8; 4];
             let mut seen: HashSet<u32> = HashSet::new();
             let mut order: VecDeque<u32> = VecDeque::new();
@@ -351,8 +534,12 @@ pub fn start(server: SocketAddr, local_port: u16, token: [u8; 8]) -> io::Result<
             }
         });
     }
-    RUNNING.lock().unwrap().push((server.ip(), stats.clone()));
+    register(server.ip(), stats.clone());
     Ok(stats)
+}
+
+pub fn register(server: IpAddr, stats: Arc<Stats>) {
+    RUNNING.lock().unwrap().push((server, stats));
 }
 
 // Run on its own with:  rustc --edition 2024 --test src/dup.rs
@@ -393,7 +580,7 @@ mod tests {
         let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
         wg.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
         let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let stats = start(addr, free, token).unwrap();
+        let stats = start(addr, free, token, true).unwrap();
         let (mut sent, mut got, mut early) = (0, 0, 0);
         let mut buf = [0u8; 64];
         while t0.elapsed() < Duration::from_secs(24) {
@@ -415,7 +602,6 @@ mod tests {
         assert!(heard(addr.ip()).unwrap() >= got);
     }
 
-    /// All ports used so far go dead at once (as after a network change): new ones must take over.
     #[test]
     fn opens_new_ports_when_all_are_dead() {
         let srv = UdpSocket::bind("127.0.0.2:0").unwrap();
@@ -435,7 +621,7 @@ mod tests {
             }
         });
         let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let stats = start(addr, free, [9u8; 8]).unwrap();
+        let stats = start(addr, free, [9u8; 8], true).unwrap();
         thread::sleep(Duration::from_secs(4));
         assert!(stats.rtt.load(Ordering::Relaxed) < 60);
         thread::sleep(Duration::from_secs(5));
@@ -448,5 +634,138 @@ mod tests {
         wg.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         wg.send_to(b"game", ("127.0.0.1", free)).unwrap();
         assert_eq!(wg.recv(&mut [0u8; 64]).unwrap(), 4);
+    }
+
+    /// The paths in use jam (from 40 to 300 ms) in the middle of a game while others stay clear: how long does the game feel it?
+    #[test]
+    fn leaves_a_jammed_path_quickly() {
+        let srv = Arc::new(UdpSocket::bind("127.0.0.3:0").unwrap());
+        let addr = srv.local_addr().unwrap();
+        let t0 = Instant::now();
+        thread::spawn(move || {
+            let mut slow: HashSet<u16> = HashSet::new(); // the ports that carried the game before the jam
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = srv.recv_from(&mut buf) else { continue };
+                let pkt = buf[..n].to_vec();
+                let at = t0.elapsed().as_secs_f32();
+                if &pkt[8..12] != PROBE && (7.0..8.0).contains(&at) {
+                    slow.insert(from.port());
+                }
+                let ms = if at >= 8.0 && slow.contains(&from.port()) { 300 } else { 40 };
+                let srv = srv.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(ms));
+                    let _ = srv.send_to(&pkt, from);
+                });
+            }
+        });
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wg.set_read_timeout(Some(Duration::from_millis(33))).unwrap();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(addr, free, [5u8; 8], true).unwrap();
+        let (mut at, mut worst, mut last_slow, mut buf) = (Vec::new(), 0.0f32, 0.0f32, [0u8; 64]);
+        while t0.elapsed() < Duration::from_secs(16) {
+            let tick = Instant::now();
+            wg.send_to(&(at.len() as u32).to_be_bytes(), ("127.0.0.1", free)).unwrap();
+            at.push(t0.elapsed().as_secs_f32());
+            while tick.elapsed() < Duration::from_millis(33) {
+                let Ok(4) = wg.recv(&mut buf) else { continue };
+                let sent = at[u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize];
+                let ms = (t0.elapsed().as_secs_f32() - sent) * 1000.0;
+                if sent > 6.0 {
+                    worst = worst.max(ms);
+                    if ms > 100.0 { last_slow = sent; }
+                }
+            }
+        }
+        println!("jam at 8.0 s: game packets were slow for {:.1} s, worst {worst:.0} ms", (last_slow - 8.0).max(0.0));
+        assert!((9.0..13.0).contains(&last_slow)); // a big, lasting one: left, but not at once
+    }
+
+    /// The ports in use get 25 ms slower in a game: too little to move by itself, so the button does it. Pressed
+    /// again when all the others are slower, it stays.
+    #[test]
+    fn the_button_moves_to_a_faster_port() {
+        let srv = Arc::new(UdpSocket::bind("127.0.0.5:0").unwrap());
+        let addr = srv.local_addr().unwrap();
+        let t0 = Instant::now();
+        thread::spawn(move || {
+            let (mut first, mut second): (HashSet<u16>, HashSet<u16>) = Default::default();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = srv.recv_from(&mut buf) else { continue };
+                let pkt = buf[..n].to_vec();
+                let at = t0.elapsed().as_secs_f32();
+                if &pkt[8..12] != PROBE {
+                    if (6.0..7.0).contains(&at) { first.insert(from.port()); }
+                    if (16.0..17.0).contains(&at) { second.insert(from.port()); }
+                }
+                let slow = (at > 7.0 && first.contains(&from.port())) || (at > 17.0 && !second.contains(&from.port()));
+                let srv = srv.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(if slow { 65 } else { 40 }));
+                    let _ = srv.send_to(&pkt, from);
+                });
+            }
+        });
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wg.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let stats = start(addr, free, [4u8; 8], true).unwrap();
+        let (mut sent, mut got, mut seen, mut buf) = (0, 0, Vec::new(), [0u8; 64]);
+        for (until, press) in [(10.5, true), (16.0, false), (18.5, true), (24.0, false)] {
+            while t0.elapsed().as_secs_f32() < until {
+                wg.send_to(b"game", ("127.0.0.1", free)).unwrap();
+                sent += 1;
+                thread::sleep(Duration::from_millis(33));
+                while wg.recv(&mut buf).is_ok() { got += 1; }
+            }
+            seen.push((stats.rtt.load(Ordering::Relaxed), *stats.switch.lock().unwrap()));
+            if press { stats.switch_port(); }
+        }
+        println!("{seen:?}, packets {got}/{sent}");
+        assert!(seen[0].0 >= 60 && matches!(seen[0].1, Switch::Idle)); // stuck, as in the real game
+        assert!(seen[1].0 < 55 && matches!(seen[1].1, Switch::Done { moved: true, from: 60.., to: ..55, .. }));
+        assert!(seen[3].0 < 55 && matches!(seen[3].1, Switch::Done { moved: false, .. }));
+        assert!(got <= sent && got >= sent - 8); // nothing lost by moving
+    }
+
+    /// The server freezes for a moment again and again, as on 2026-12-22: all ports jump, and changing them is useless.
+    #[test]
+    fn keeps_its_ports_through_short_spikes() {
+        let srv = Arc::new(UdpSocket::bind("127.0.0.4:0").unwrap());
+        let addr = srv.local_addr().unwrap();
+        let t0 = Instant::now();
+        let used: Arc<Mutex<HashSet<u16>>> = Default::default();
+        let log = used.clone();
+        thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = srv.recv_from(&mut buf) else { continue };
+                let pkt = buf[..n].to_vec();
+                let at = t0.elapsed().as_secs_f32();
+                if &pkt[8..12] != PROBE && at > 6.5 {
+                    log.lock().unwrap().insert(from.port());
+                }
+                // a little different per port and moment, plus a jump of 150 ms for a second out of two
+                let ms = 36 + (from.port() as u64 * 7 + (at * 20.0) as u64 * 13) % 15 + if at > 7.0 && at % 2.0 < 1.0 { 150 } else { 0 };
+                let srv = srv.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(ms));
+                    let _ = srv.send_to(&pkt, from);
+                });
+            }
+        });
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        start(addr, free, [6u8; 8], true).unwrap();
+        while t0.elapsed() < Duration::from_secs(20) {
+            wg.send_to(b"game", ("127.0.0.1", free)).unwrap();
+            thread::sleep(Duration::from_millis(33));
+        }
+        let n = used.lock().unwrap().len();
+        println!("ports used during 13 s of short spikes: {n}");
+        assert!(n <= COPIES);
     }
 }

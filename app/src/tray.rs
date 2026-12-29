@@ -15,7 +15,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    System::{LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
+    System::{Com::*, LibraryLoader::GetModuleHandleW, Registry::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -31,6 +31,8 @@ static TRAY: AtomicIsize = AtomicIsize::new(0);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static ICON_OFF: AtomicIsize = AtomicIsize::new(0);
 static ICON_ON: AtomicIsize = AtomicIsize::new(0);
+/// The green dot on the taskbar button.
+static DOT: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static HINTED: AtomicBool = AtomicBool::new(false);
 
@@ -42,8 +44,8 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "LoL Route Open";
 
 const ID_TOGGLE: usize = 1;
-const ID_LOL: usize = 10;
-const ID_ALL: usize = 11;
+/// Game number n is ID_GAME + n.
+const ID_GAME: usize = 100;
 const ID_OPEN: usize = 40;
 const ID_AUTOSTART: usize = 41;
 const ID_QUIT: usize = 50;
@@ -51,6 +53,8 @@ const ID_QUIT: usize = 50;
 thread_local! {
     /// Last tooltip / connected state pushed to the shell, so the timer only updates on change.
     static LAST: RefCell<(String, Option<bool>)> = RefCell::new((String::new(), None));
+    /// The taskbar, what the dot was last set for (window, on screen, connected), and how often to set it again.
+    static BUTTON: RefCell<(*mut c_void, (isize, bool, bool), u8)> = const { RefCell::new((null_mut(), (0, false, false), 0)) };
 }
 
 fn w(s: &str) -> Vec<u16> {
@@ -198,19 +202,20 @@ fn snap() -> Snap {
     Snap {
         connected: backend::is_live(&s),
         busy: s.busy,
-        ping: s.relay.back().copied().flatten(),
+        ping: s.shown.back().copied().flatten(),
         game: s.settings.game.clone(),
     }
 }
 
 fn game_name(g: &str) -> &'static str {
-    if g == "lol" { "League only" } else { "all games" }
+    crate::games::by_id(g).name
 }
 
 fn status(s: &Snap) -> String {
     let ping = s.ping.map(|p| format!(" {p} ms")).unwrap_or_default();
     match (s.busy, s.connected) {
         (Some("CONNECTING"), _) => "Connecting... approve the admin prompt".into(),
+        (Some("SWITCHING"), _) => "Switching...".into(),
         (Some(_), true) => "Disconnecting...".into(),
         (Some(b), false) => format!("{}...", b.to_lowercase()),
         (None, true) => format!("Connected{ping} ({})", game_name(&s.game)),
@@ -278,6 +283,36 @@ unsafe fn push_icon(h: HWND, msg: NOTIFY_ICON_MESSAGE, force: bool) {
     }
 }
 
+/// Green dot on the taskbar button while connected. The button is new each time the window comes back from
+/// the tray, and a moment later than the window, so the dot is set a few times after every change.
+unsafe fn dot(anew: bool) {
+    type Unknown = *mut *const [usize; 21]; // ITaskbarList3
+    BUTTON.with_borrow_mut(|(bar, was, again)| unsafe {
+        let h = main_window();
+        let now = (h as isize, !h.is_null() && IsWindowVisible(h) != 0, snap().connected);
+        if anew || now != *was {
+            (*was, *again) = (now, 3);
+        }
+        if *again == 0 || !now.1 {
+            return;
+        }
+        *again -= 1;
+        if bar.is_null() {
+            let class = windows_sys::core::GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+            let list3 = windows_sys::core::GUID::from_u128(0xea1afb91_9e28_4b86_90e9_9e9f8a5eefaf);
+            if CoCreateInstance(&class, null_mut(), CLSCTX_INPROC_SERVER, &list3, bar) < 0 || bar.is_null() {
+                *bar = null_mut();
+                return;
+            }
+            let start: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute((**(*bar as Unknown))[3]);
+            start(*bar);
+        }
+        let set: unsafe extern "system" fn(*mut c_void, HWND, HICON, *const u16) -> i32 = std::mem::transmute((**(*bar as Unknown))[18]);
+        let icon = if now.2 { DOT.load(Relaxed) } else { 0 };
+        set(*bar, h, icon as HICON, w("Connected").as_ptr());
+    });
+}
+
 unsafe fn balloon(h: HWND, title: &str, text: &str) {
     unsafe {
         let mut nid = base(h);
@@ -304,6 +339,8 @@ unsafe fn run() {
         ICON_OFF.store(load_icon("icon-off.ico") as isize, Relaxed);
         let on = load_icon("icon.ico");
         ICON_ON.store(if on.is_null() { ICON_OFF.load(Relaxed) } else { on as isize }, Relaxed);
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        DOT.store(load_icon("icons/dot.ico") as isize, Relaxed);
         push_icon(h, NIM_ADD, true);
         SetTimer(h, 1, 1000, None);
         let mut msg: MSG = zeroed();
@@ -335,10 +372,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_TIMER => {
                 push_icon(h, NIM_MODIFY, false);
+                dot(false);
                 0
             }
             m if m != 0 && m == TASKBAR_CREATED.load(Relaxed) => {
                 push_icon(h, NIM_ADD, true); // Explorer restarted: put the icon back
+                dot(true);
                 0
             }
             _ => DefWindowProcW(h, msg, wp, lp),
@@ -354,8 +393,6 @@ unsafe fn add(m: HMENU, id: usize, text: &str, flags: u32) {
 unsafe fn menu(h: HWND) {
     unsafe {
         let s = snap();
-        let locked = s.connected || s.busy.is_some();
-        let lock = if locked { MF_GRAYED } else { 0 };
         let chk = |on: bool| if on { MF_CHECKED } else { 0 };
 
         let m = CreatePopupMenu();
@@ -369,8 +406,12 @@ unsafe fn menu(h: HWND) {
         add(m, ID_TOGGLE, toggle, if s.busy.is_some() { MF_GRAYED } else { 0 });
 
         let g = CreatePopupMenu();
-        add(g, ID_ALL, "All games (all traffic)", chk(s.game != "lol") | lock);
-        add(g, ID_LOL, "League of Legends only", chk(s.game == "lol") | lock);
+        // the long rest of the list is in the window
+        let near = |(i, g): &(usize, &crate::games::Game)| *i < crate::games::MAIN || s.game == g.id || crate::games::is_open(g.id);
+        for (i, game) in crate::games::GAMES.iter().enumerate().filter(near) {
+            let name = if crate::games::is_open(game.id) { format!("{} (open)", game.name) } else { game.name.into() };
+            add(g, ID_GAME + i, &name, chk(s.game == game.id) | if s.busy.is_some() { MF_GRAYED } else { 0 });
+        }
         let gl = w(&format!("Game: {}", game_name(&s.game)));
         AppendMenuW(m, MF_POPUP, g as usize, gl.as_ptr());
         AppendMenuW(m, MF_SEPARATOR, 0, null());
@@ -390,8 +431,7 @@ unsafe fn menu(h: HWND) {
         let queue = |c: Cmd| CMDS.lock().unwrap().push(c);
         match id {
             ID_TOGGLE => queue(Cmd::Toggle),
-            ID_LOL => queue(Cmd::Game("lol")),
-            ID_ALL => queue(Cmd::Game("all")),
+            ID_GAME.. => queue(Cmd::Game(crate::games::GAMES[id - ID_GAME].id)),
             ID_OPEN => show_main(),
             ID_AUTOSTART => set_autostart(!autostart()),
             ID_QUIT => quit(h, s.connected),
