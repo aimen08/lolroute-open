@@ -55,7 +55,8 @@ impl Dashboard {
             (true, _) => found,
             _ => std::iter::once(games::by_id("auto")).chain(more.iter().filter(up)).chain(main.iter().filter(|g| g.id != "auto")).collect(),
         };
-        let far: Vec<&'static Game> = if looking { vec![] } else { more.iter().filter(|g| !up(g)).collect() };
+        let mut far: Vec<&'static Game> = if looking { vec![] } else { more.iter().filter(|g| !up(g)).collect() };
+        far.sort_by_key(|g| g.name.to_lowercase());
         let mut row = |g: &'static Game| {
             let chosen = s.settings.game == g.id;
             let open = games::is_open(g.id);

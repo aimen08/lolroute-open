@@ -139,6 +139,7 @@ pub static GAMES: &[Game] = &[
     more("warframe", "Warframe", "WF", "shoot", 0xf0a050, &["warframe*"]),
     more("worldoftanks", "World of Tanks", "WOT", "shoot", 0xf0a050, &["worldoftanks.exe"]),
     more("worldofwarships", "World of Warships", "WOW", "shoot", 0xf0a050, &["worldofwarships.exe"]),
+    more("thefinals", "The Finals", "FIN", "shoot", 0xf0a050, &["discovery.exe", "discovery-d.exe", "discovery-e.exe"]),
 ];
 
 /// So many real games are in the list.
@@ -523,7 +524,7 @@ pub mod tests {
         assert_eq!((kind("barcod.exe"), kind("EAAntiCheat.GameServiceLauncher.exe")), (OTHER, OTHER));
         assert_eq!((kind("LeagueClient.exe"), kind("chrome.exe"), kind("é.exe"), kind("Discord.exe")), (OTHER, OTHER, OTHER, TALK));
         assert!(covers("lol", "val") && covers("auto", "cs2") && covers("all", "lol") && !covers("fc", "cs2") && !covers("lol", "fc"));
-        assert!(count() == 70 && GAMES.len() < 128 && GAMES[MAIN - 1].id == "pc" && GAMES.iter().enumerate().all(|(i, g)| index(g.id) == i));
+        assert!(count() == 71 && GAMES.len() < 128 && GAMES[MAIN - 1].id == "pc" && GAMES.iter().enumerate().all(|(i, g)| index(g.id) == i));
     }
 
     /// No two games may claim the same program, and every game can be found by its own name.
@@ -538,7 +539,7 @@ pub mod tests {
         }
         let first = |q: &str| search(q).first().map(|g| g.id);
         println!("{} games", count());
-        assert_eq!((first("warth"), first("pay day"), first("REPO"), first("gta"), first("tslgame"), first("cs2"), first("zzz")), (Some("warthunder"), Some("payday2"), Some("repo"), Some("fivem"), Some("pubg"), Some("cs2"), None));
+        assert_eq!((first("warth"), first("pay day"), first("REPO"), first("gta"), first("tslgame"), first("cs2"), first("the finals"), first("zzz")), (Some("warthunder"), Some("payday2"), Some("repo"), Some("fivem"), Some("pubg"), Some("cs2"), Some("thefinals"), None));
         // helpers that come with games, and programs of everyday use
         for p in ["start_protected_game.exe", "javaw.exe", "launcher.exe", "steam.exe", "explorer.exe", "msedge.exe", "MarvelRivals_Launcher.exe"] {
             assert_eq!(kind(p), OTHER, "{p}");

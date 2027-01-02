@@ -10,7 +10,7 @@ One file, no installer. Windows may warn about an unknown publisher because the 
 Lag every evening, while the rest of the day is fine? Your provider's link to the game servers may be
 jammed. LoL Route sends your game through **your own VPS** on a better route, and repairs packet loss on the way.
 
-**Works with all online games.** 70 of them are in the list by name, League of Legends, Valorant, FC 27, CS2 and
+**Works with all online games.** 71 of them are in the list by name, League of Legends, Valorant, FC 27, CS2 and
 Fortnite among them, and there is a choice for every other game.
 
 It is a Windows app plus a small relay that it installs on your VPS for you. There is no account and no
@@ -67,7 +67,7 @@ evening, so run the test yourself before you pay.
 | Part | What it does |
 |---|---|
 | **The route** | WireGuard carries the game to your VPS, so it avoids the jammed link. This is the main fix. |
-| **Port picking** | Providers spread traffic over several links by port number. The app times 24 ports all the time and uses the 3 fastest. |
+| **Port picking** | Providers spread traffic over several links by port number. The app times 24 ports all the time and uses the 3 fastest. When one of them turns slow during a match, only that one is replaced. |
 | **Three copies** | Each small packet is sent three times, 5 ms apart. A packet is only lost when all three are. |
 
 What goes through your VPS depends on what you choose in the list:

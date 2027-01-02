@@ -7,8 +7,9 @@
 //! Fast paths: the provider spreads traffic over several links and picks the link from the packet's
 //! addresses AND ports. In the evening some links are jammed (300 ms) while others are clear
 //! (40 ms). So we open many sockets (= many source ports), keep timing each one against the
-//! server, and send the copies through the three fastest. During a game they stay the same: only when
-//! the game has clearly felt a slow line for a few seconds are others taken.
+//! server, and send the copies through the three fastest. During a game the slowest of the three is
+//! replaced, one at a time, when another has been clearly better and steadier for a while; the other two
+//! carry the game meanwhile. All three are only left at once when the game has felt a big jam.
 //!
 //! Wire format: 8-byte shared token | 4-byte session id | 4-byte sequence number | WireGuard packet
 //! Timing probe: same header with session "PING"; the server sends it straight back.
@@ -38,7 +39,7 @@ const PROBE: &[u8; 4] = b"PING";
 /// Source ports tried against a server that answers probes.
 const PATHS: usize = 24;
 /// How often a path in use / a spare path is timed: during a game, and (to save traffic) when nothing is played.
-const PROBE_GAME: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(2000)];
+const PROBE_GAME: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(1500)];
 const PROBE_IDLE: [Duration; 2] = [Duration::from_millis(1000), Duration::from_millis(5000)];
 /// All paths at the start, and as soon as the path in use turns bad, so the choice is made on fresh numbers.
 const PROBE_HURRY: Duration = Duration::from_millis(500);
@@ -49,6 +50,18 @@ const TICK: Duration = Duration::from_millis(50);
 const GAME_PPS: u32 = 10;
 /// Timing results remembered per path.
 const HIST: usize = 5;
+/// Timings per path that say how steady it is. A path in use keeps as many seconds of them as a spare one.
+const LONG: usize = 12;
+const LONG_EVERY: Duration = Duration::from_millis(1400);
+/// During a game the worst of the three makes room for a path that has been this much better (ms) for this long,
+/// at most one per PAUSE.
+const CLOSER: f32 = 10.0;
+const SURE: Duration = Duration::from_secs(2);
+const PAUSE: Duration = Duration::from_secs(2);
+/// A path this much (ms) above its own good timings is jumping. When more than a third do at the same moment, it is the
+/// server or the line at home, and another port does not help: then nothing is replaced for a while.
+const WILD: f32 = 40.0;
+const SHARED: Duration = Duration::from_secs(5);
 /// A new path must be this much better (ms) to replace one in use, so we do not hop around.
 const STICKY: f32 = 2.0;
 /// During a game the paths are only changed when another choice has been this much better (ms) for this long.
@@ -150,6 +163,8 @@ struct Path {
     waiting: Option<(u32, Instant)>,
     last: Option<Instant>,
     hist: VecDeque<Option<f32>>,
+    /// One timing per LONG_EVERY and when it came, so that paths in use and spare ones are judged alike.
+    long: VecDeque<(Instant, Option<f32>)>,
     /// Probes lost in a row. After HIST of them the path gets a new socket.
     dead: usize,
 }
@@ -161,6 +176,29 @@ impl Path {
         if self.hist.len() > HIST {
             self.hist.pop_front();
         }
+        if self.long.back().is_none_or(|l| l.0.elapsed() >= LONG_EVERY) {
+            self.long.push_back((Instant::now(), ms));
+        }
+        if self.long.len() > LONG {
+            self.long.pop_front();
+        }
+    }
+    /// What the path can be counted on for: 8 of 10 timings of the last quarter minute were at least this good. A few
+    /// lost ones cost little, because the other copies make up for them.
+    fn steady(&self) -> Option<f32> {
+        let (_, high) = self.range()?;
+        let lost = self.long.iter().filter(|l| l.1.is_none()).count() as f32 / self.long.len() as f32;
+        Some(high + 50.0 * lost)
+    }
+    /// Is it far above its own good timings at this moment?
+    fn jumping(&self) -> Option<bool> {
+        Some(self.hist.back()?.unwrap_or(LOST_AFTER.as_millis() as f32) - self.range()?.0 > WILD)
+    }
+    /// The faster and the slower end of the timings, without the few that stand out.
+    fn range(&self) -> Option<(f32, f32)> {
+        let mut v: Vec<f32> = self.long.iter().filter_map(|l| l.1).collect();
+        v.sort_by(f32::total_cmp);
+        (v.len() >= 4).then(|| (v[v.len() / 5], v[v.len() * 4 / 5]))
     }
     /// How long the probe on its way has been out, if that is already clearly longer than usual.
     fn late(&self) -> Option<f32> {
@@ -225,6 +263,11 @@ fn choose(paths: &[Path], current: [usize; COPIES]) -> [usize; COPIES] {
 struct Calm {
     slow: Option<Instant>,
     bad: [Option<Instant>; COPIES],
+    /// Since when a spare path has been clearly better than the worst in use, and when the last one was replaced.
+    closer: Option<Instant>,
+    moved: Option<Instant>,
+    /// When many paths jumped at the same moment.
+    shared: Option<Instant>,
 }
 
 impl Calm {
@@ -250,7 +293,36 @@ impl Calm {
                 next[k] = best.into_iter().find(|b| !next.contains(b)).unwrap_or(best[0]);
             }
         }
+        if next != via {
+            return next;
+        }
+        let jumping: Vec<bool> = paths.iter().filter_map(Path::jumping).collect();
+        if jumping.iter().filter(|j| **j).count() * 3 > jumping.len() {
+            self.shared = Some(Instant::now());
+        }
+        let calm = self.shared.is_none_or(|t| t.elapsed() >= SHARED);
+        let better = if calm { Self::closer(paths, via) } else { None };
+        if since(&mut self.closer, better.is_some()) >= SURE && self.moved.is_none_or(|t| t.elapsed() >= PAUSE) {
+            if let Some((k, i)) = better {
+                next[k] = i;
+                (self.closer, self.moved) = (None, Some(Instant::now()));
+                // the best one first: its copy leaves first
+                next.sort_by(|a, b| paths[*a].steady().unwrap_or(f32::MAX).total_cmp(&paths[*b].steady().unwrap_or(f32::MAX)));
+            }
+        }
         next
+    }
+    /// Which of the three to replace, and by which path.
+    fn closer(paths: &[Path], via: [usize; COPIES]) -> Option<(usize, usize)> {
+        // the same path twice (the others were much slower at the start) counts as a free place
+        let worth = |k: usize| if via[..k].contains(&via[k]) { Some(f32::MAX) } else { paths[via[k]].steady() };
+        let (worst, at) = (0..COPIES).filter_map(|k| Some((worth(k)?, k))).max_by(|a, b| a.0.total_cmp(&b.0))?;
+        let (spare, i) = (0..paths.len()).filter(|i| !via.contains(i)).filter_map(|i| Some((paths[i].steady()?, i))).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        let first = via.iter().filter_map(|i| paths[*i].steady()).min_by(f32::total_cmp)?;
+        // the usual timing has to be better as well: a few jumps that one path happened to meet prove nothing
+        let usual = |i: usize| middle(paths[i].long.iter().rev().take(7).filter_map(|l| l.1).collect()).unwrap_or(f32::MAX);
+        let good = if worst == f32::MAX { spare < first + SPREAD } else { spare + CLOSER < worst && usual(i) + CLOSER / 2.0 < usual(via[at]) };
+        good.then_some((at, i))
     }
 }
 
@@ -683,7 +755,60 @@ mod tests {
         assert!((9.0..13.0).contains(&last_slow)); // a big, lasting one: left, but not at once
     }
 
-    /// The ports in use get 25 ms slower in a game: too little to move by itself, so the button does it. Pressed
+    /// As in the evening of 2026-12-31: the ports in use get 20 ms slower during a game and jump about, others stay
+    /// clear. The game must move over by itself, one port at a time, without losing a packet or feeling the change.
+    #[test]
+    fn moves_over_one_by_one_when_others_are_steadier() {
+        let srv = Arc::new(UdpSocket::bind("127.0.0.8:0").unwrap());
+        let addr = srv.local_addr().unwrap();
+        let t0 = Instant::now();
+        let used: Arc<Mutex<Vec<(f32, u16)>>> = Default::default();
+        let log = used.clone();
+        thread::spawn(move || {
+            let mut slow: HashSet<u16> = HashSet::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((n, from)) = srv.recv_from(&mut buf) else { continue };
+                let pkt = buf[..n].to_vec();
+                let at = t0.elapsed().as_secs_f32();
+                if &pkt[8..12] != PROBE {
+                    log.lock().unwrap().push((at, from.port()));
+                    if (7.0..8.0).contains(&at) { slow.insert(from.port()); }
+                }
+                let ms = if at >= 8.0 && slow.contains(&from.port()) { 60 + (at * 7.0) as u64 % 3 * 10 } else { 40 };
+                let srv = srv.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(ms));
+                    let _ = srv.send_to(&pkt, from);
+                });
+            }
+        });
+        let wg = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wg.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        let free = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let stats = start(addr, free, [8u8; 8], true).unwrap();
+        let (mut sent, mut got, mut buf, mut jammed) = (0, 0, [0u8; 64], 0);
+        while t0.elapsed() < Duration::from_secs(27) {
+            wg.send_to(b"game", ("127.0.0.1", free)).unwrap();
+            sent += 1;
+            thread::sleep(Duration::from_millis(33));
+            while wg.recv(&mut buf).is_ok() { got += 1; }
+            if jammed == 0 && t0.elapsed().as_secs_f32() > 9.5 { jammed = stats.rtt.load(Ordering::Relaxed); }
+        }
+        let now = stats.rtt.load(Ordering::Relaxed);
+        let v = used.lock().unwrap();
+        let ports = |a: f32, b: f32| v.iter().filter(|x| x.0 >= a && x.0 < b).map(|x| x.1).collect::<HashSet<_>>();
+        let (old, new) = (ports(7.0, 8.0), ports(26.0, 27.0));
+        let first = v.iter().find(|x| x.0 > 8.0 && !old.contains(&x.1)).unwrap().0;
+        println!("{jammed} ms in the jam, first new port after {:.1} s, then {now} ms, packets {got}/{sent}", first - 8.0);
+        assert!(jammed >= 58 && now < 55);
+        assert!(first > 9.5 && first < 18.0); // four of the last seven timings have to be slow, then 2 s to be sure
+        assert!(ports(first - 0.1, first + 1.5).difference(&old).count() == 1); // one at a time
+        assert!(old.is_disjoint(&new) && new.len() == COPIES);
+        assert!(got <= sent && got >= sent - 8);
+    }
+
+    /// The ports in use get 25 ms slower in a game: the button moves at once, without waiting. Pressed
     /// again when all the others are slower, it stays.
     #[test]
     fn the_button_moves_to_a_faster_port() {
@@ -725,7 +850,7 @@ mod tests {
             if press { stats.switch_port(); }
         }
         println!("{seen:?}, packets {got}/{sent}");
-        assert!(seen[0].0 >= 60 && matches!(seen[0].1, Switch::Idle)); // stuck, as in the real game
+        assert!(seen[0].0 >= 60 && matches!(seen[0].1, Switch::Idle)); // not moved by itself yet
         assert!(seen[1].0 < 55 && matches!(seen[1].1, Switch::Done { moved: true, from: 60.., to: ..55, .. }));
         assert!(seen[3].0 < 55 && matches!(seen[3].1, Switch::Done { moved: false, .. }));
         assert!(got <= sent && got >= sent - 8); // nothing lost by moving
@@ -745,7 +870,8 @@ mod tests {
                 let Ok((n, from)) = srv.recv_from(&mut buf) else { continue };
                 let pkt = buf[..n].to_vec();
                 let at = t0.elapsed().as_secs_f32();
-                if &pkt[8..12] != PROBE && at > 6.5 {
+                // (before the jumps begin at 7 s, one port may still make room for a faster one)
+                if &pkt[8..12] != PROBE && at > 8.0 {
                     log.lock().unwrap().insert(from.port());
                 }
                 // a little different per port and moment, plus a jump of 150 ms for a second out of two
@@ -765,7 +891,7 @@ mod tests {
             thread::sleep(Duration::from_millis(33));
         }
         let n = used.lock().unwrap().len();
-        println!("ports used during 13 s of short spikes: {n}");
+        println!("ports used during 12 s of short spikes: {n}");
         assert!(n <= COPIES);
     }
 }
